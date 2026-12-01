@@ -103,16 +103,16 @@ def GetGeometryParams(spark: SparkSession) -> DataFrame:
     "name" should start with "PLANE_NAMES".
     """
     global prm_df
-    columns=["name", "ns2mm","delayoffset", "linecalib","exchange","reflectx","geometry","TXSumLimit","TYSumLimit"]
+    columns=["name","ns2mm","xy_offset","ns_offset","pos_offset","exchange","reflectx","geometry"]
 
-    detprm = [["f31A",[1.242,-1.231],[0.46,-1.06],[-4.91,-3.63],  0, 0,[ -4.3,4.3,-14.4],[-9999., 9999.],[-9999., 9999.]],
-        ["f31B",[1.259,-1.246],[1.07,-0.51],[-11.51,16.34],  0, 0,[ 4.3,-4.3,14.4],   [-9999., 9999.],[-9999., 9999.]],
-        ["f32A",[1.241,-1.237],[1.37,-0.21],[6.3435,9.3776], 0, 0,[ -4.3,4.3,875.6],[-9999., 9999.],[-9999., 9999.]],
-        ["f32B",[1.236,-1.232],[1.2,-0.27], [5.0054,7.6443], 0, 0,[ 4.3,-4.3,904.4],[-9999., 9999.],[-9999., 9999.]],
-        ["fe71",[1.212,1.228],[-1.24775,-0.985438],[0.0,0.0], 0, 0,[ 0.0,0.0,182.8],  [-9999., 9999.],[-9999., 9999.]],
-        ["fe72",[1.257,1.257],[0.05,0.04],[4.02,0.661], 0, 0,[ 0.0,0.0,502.8],  [-9999., 9999.],[-9999., 9999.]],
-        ["fe81", [1.226,1.221],[0.75,0.63], [0.21,2.17], 0, 0,[ 0.0,0.0,-880.85],[-9999., 9999.],[-9999., 9999.]],
-    ]
+    detprm = [["f31A",[1.242,-1.231],[0.46,-1.06],[-4.91,-3.63],[1.05,0.0,],0, 0,[-4.3,4.3,-14.4]],
+        ["f31B",[1.259,-1.246],[1.07,-0.51],[-11.51,16.34],[0.57,0.0], 0, 0,[4.3,-4.3,14.4]],
+        ["f32A",[1.241,-1.237],[1.37,-0.21],[6.3435,9.3776],[1.98,0.0], 0, 0,[ -4.3,4.3,875.6]],
+        ["f32B",[1.236,-1.232],[1.2,-0.27], [5.0054,7.6443],[1.76,0.0], 0, 0,[  4.3,-4.3,904.4]],
+        ["fe71",[1.212,1.228],[-1.24775,-0.985438],[0.0,0.0],[0.0,0.0],0, 0,[ -4.3,4.3,182.8]],
+        ["fe72",[1.257,1.257],[0.05,0.04], [0.0,0.0],[0.0,0.0], 0, 0,[ -4.3,4.3,502.8]],
+        ["fe81",[1.226,1.221],[0.75,0.63],[0.0,0.0],[0.0,0.0], 0, 0,[ -4.3,4.3,182.8]]
+        ]
     detprm = [
         [[float(value) for value in values] if isinstance(values, (list, tuple)) else values
          for values in row]
@@ -162,11 +162,11 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
     )
     df = df.withColumn("rank", F.row_number().over(hit_window))
     df = df.filter(F.col("rank") == 1).drop("rank")
-    df = calibrator.ToFloat(df,"charge", 0, 0.09765627)
-    df = calibrator.ToFloat(df,"timing", 0, 0.09765627)
+    ch2ns=0.09765627 # channel to ns conversion factor
+    df = calibrator.ToFloat(df,"charge", 0, ch2ns)
+    df = calibrator.ToFloat(df,"timing", 0, ch2ns)
 
     dlppac_df = rawDF.select(constants.ID_COLNAME).dropDuplicates([constants.ID_COLNAME])
-
 
     for ppac in DETECTOR_NAMES:
         df_a = df.filter(F.col("cat") == ppac+"a")

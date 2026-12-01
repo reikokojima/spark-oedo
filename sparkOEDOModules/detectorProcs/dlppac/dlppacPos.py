@@ -25,7 +25,7 @@ def dlppacPos(
     Geometry offsets are applied when reflectx is enabled, as in Process().
     """
     parameters = prm_df.filter(F.col("name") == ppac).select(
-        "ns2mm", "delayoffset", "linecalib", "exchange", "reflectx", "geometry"
+        "ns2mm", "xy_offset", "ns_offset", "pos_offset", "exchange", "reflectx", "geometry"
     ).collect()
     if len(parameters) != 1:
         raise ValueError(
@@ -48,32 +48,25 @@ def dlppacPos(
     df_x = df_x1.join(df_x2, on=[constants.ID_COLNAME], how="inner")
     df_y = df_y1.join(df_y2, on=[constants.ID_COLNAME], how="inner")
 
-    df_x = df_x.withColumn(
-        "dTX",
-        F.col(f"{ppac}x1_timing") - F.col(f"{ppac}x2_timing")
-        + param.delayoffset[0] - param.linecalib[0],
-    ).withColumn("TXsum", F.col(f"{ppac}x1_timing") + F.col(f"{ppac}x2_timing"))
-    df_y = df_y.withColumn(
-        "dTY",
-        F.col(f"{ppac}y1_timing") - F.col(f"{ppac}y2_timing")
-        + param.delayoffset[1] - param.linecalib[1],
-    ).withColumn("TYsum", F.col(f"{ppac}y1_timing") + F.col(f"{ppac}y2_timing"))
+    df_x = df_x.withColumn("dTX",F.col(f"{ppac}x1_timing") - F.col(f"{ppac}x2_timing") - param.ns_offset[0])\
+        .withColumn("TXsum", F.col(f"{ppac}x1_timing") + F.col(f"{ppac}x2_timing"))
+    df_y = df_y.withColumn("dTY",F.col(f"{ppac}y1_timing") - F.col(f"{ppac}y2_timing") - param.ns_offset[1])\
+        .withColumn("TYsum", F.col(f"{ppac}y1_timing") + F.col(f"{ppac}y2_timing"))
 
     if param.exchange:
         # Exchange the axis frames so each expression uses its own timing pair.
         df_x, df_y = df_y, df_x
-        df_x = df_x.withColumn("GetX", F.col("dTY") * param.ns2mm[1] * 0.5)
-        df_y = df_y.withColumn("GetY", F.col("dTX") * param.ns2mm[0] * 0.5)
+        df_x = df_x.withColumn("GetX", F.col("dTY") * param.ns2mm[1] * 0.5 - param.xy_offset[1] - param.pos_offset[1])
+        df_y = df_y.withColumn("GetY", F.col("dTX") * param.ns2mm[0] * 0.5 - param.xy_offset[0] - param.pos_offset[0])
     else:
-        df_x = df_x.withColumn("GetX", F.col("dTX") * param.ns2mm[0] * 0.5)
-        df_y = df_y.withColumn("GetY", F.col("dTY") * param.ns2mm[1] * 0.5)
+        df_x = df_x.withColumn("GetX", F.col("dTX") * param.ns2mm[0] * 0.5 - param.xy_offset[0] - param.pos_offset[0])
+        df_y = df_y.withColumn("GetY", F.col("dTY") * param.ns2mm[1] * 0.5 - param.xy_offset[1] - param.pos_offset[1])
 
     if param.reflectx:
-        df_x = df_x.withColumn("GetX", -F.col("GetX") - param.geometry[0])
+        df_x = df_x.withColumn("GetX", -F.col("GetX"))
     else:
-        df_x = df_x.withColumn("GetX", F.col("GetX") - param.geometry[0])
+        df_x = df_x.withColumn("GetX", F.col("GetX"))
 
-    df_y = df_y.withColumn("GetY", F.col("GetY") - param.geometry[1])
  
 
     return df_x, df_y

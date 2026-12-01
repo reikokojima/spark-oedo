@@ -17,7 +17,6 @@ from pyspark.sql import functions as F
 from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibrator, constants, monotoneTableConverter,track
 from sparkOEDOModules.detectorProcs.srppac import srppacPosDqdx
 
-#DETECTOR_NAMES = ["sr91","sr92","src1","src2","sr11","sr12"]
 DETECTOR_NAMES = ["sr91","sr92","src1","src2","sr11","sr12"]
 PLANE_NAMES=["sr9","src","sr1"]
 
