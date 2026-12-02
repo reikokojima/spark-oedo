@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 from pyspark.sql import SparkSession, Column
 from pyspark.sql.functions import pandas_udf
+from pyspark.sql import functions as F
 from sparkOEDOModules.procModules import constants
 from typing import Callable
 
@@ -23,13 +24,14 @@ def getConverterUDF(spark: SparkSession, fileName: str) -> Callable[[Column],Col
     """
     # Step 1: Read the CSV with "x" and "y" columns into a Pandas DataFrame
     csv_df = spark.read.csv(constants.PRMFILE_PATH + f"/{fileName}",header=True, inferSchema=True)
-    csv_df = csv_df.orderBy("x").dropDuplicates(["y"])
+    # Deduplication shuffles rows, so sort afterwards. Keep the smallest x
+    # for each plateau deterministically on both CPU and GPU.
+    csv_df = csv_df.groupBy("y").agg(F.min("x").alias("x")).orderBy("x")
 
     # Step 2: Create an interpolation function from the CSV data
-    x_csv = np.array(csv_df.select("x").collect())
-    y_csv = np.array(csv_df.select("y").collect())
-    x_csv = np.ravel(x_csv)
-    y_csv = np.ravel(y_csv)
+    rows = csv_df.select("x", "y").collect()
+    x_csv = np.array([row["x"] for row in rows])
+    y_csv = np.array([row["y"] for row in rows])
     interp_func = lambda x: np.interp(x, x_csv, y_csv)
 
     # Step 3: Register the interpolation function as a pandas_udf

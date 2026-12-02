@@ -109,6 +109,7 @@ def make_dqdx(
 
 def main():
     import argparse
+    from sparkOEDOModules.procModules import gpu
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True,
@@ -117,6 +118,7 @@ def main():
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
     parser.add_argument('--max-hit', type=int, default=8,
                         help='maximum hits per event (default: 8)')
+    gpu.add_arguments(parser)
     args = parser.parse_args()
     if args.partitions is not None and args.partitions < 1:
         parser.error('--partitions must be positive')
@@ -138,6 +140,10 @@ def main():
         builder = (builder.master(constants.MASTER)
                    .config('spark.driver.memory', '20g')
                    .config('spark.executor.memory', '20g'))
+    try:
+        builder = gpu.configure(builder, args)
+    except ValueError as exc:
+        parser.error(str(exc))
     spark = builder.getOrCreate()
     df = None
     try:

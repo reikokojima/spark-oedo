@@ -7,7 +7,7 @@ Raw RIDF files and block_data Parquet must first be converted to segments.
 Run from the repository root with the spark-oedo environment active::
 
     python -m sparkOEDOModules.detectorProcs.srppac.srppacMain \
-        --input /path/to/run_segdata.parquet --full
+        --input /path/to/run_segdata --full
 
 Configure the Scala decoder JAR in the environment before starting Spark.
 """
@@ -17,8 +17,8 @@ from pyspark.sql import functions as F
 from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibrator, constants, monotoneTableConverter,track
 from sparkOEDOModules.detectorProcs.srppac import srppacPosDqdx
 
-DETECTOR_NAMES = ["sr91","sr92","src1","src2","sr11","sr12"]
-PLANE_NAMES=["sr9","src","sr1"]
+DETECTOR_NAMES = ["sr91","sr92"]
+PLANE_NAMES=["sr9"]
 
 mapping_df = None
 tref_mapping_df = None
@@ -40,9 +40,11 @@ def LoadCSVFiles(spark: SparkSession):
         new_udfs = {}
         for det in DETECTOR_NAMES:
             new_udfs[det + '_xc0'] = monotoneTableConverter.getConverterUDF(
-                spark, 'srppac/' + det + '_xc0.csv')
+                #spark, 'srppac/' + det + '_xc0.csv')
+                spark, 'srppac/dqdx_' + det + 'x.csv')
             new_udfs[det + '_yc0'] = monotoneTableConverter.getConverterUDF(
-                spark, 'srppac/' + det + '_yc0.csv')
+                #spark, 'srppac/' + det + '_yc0.csv')
+                spark, 'srppac/dqdx_' + det + 'y.csv')
         mapping_df, tref_mapping_df, udf_dict = new_mapping, new_tref, new_udfs
 
 
@@ -252,6 +254,7 @@ def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
  
 def main():
     import argparse
+    from sparkOEDOModules.procModules import gpu
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True,
@@ -260,6 +263,7 @@ def main():
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
     parser.add_argument('--full', help='output full time charge data', action='store_true')
     parser.add_argument('--require', help='required ppac name. Rows without this ppac column will be deleted')
+    gpu.add_arguments(parser)
     args = parser.parse_args()
     if args.partitions is not None and args.partitions < 1:
         parser.error('--partitions must be positive')
@@ -277,6 +281,10 @@ def main():
         builder = (builder.master(constants.MASTER)
                    .config('spark.driver.memory', '20g')
                    .config('spark.executor.memory', '20g'))
+    try:
+        builder = gpu.configure(builder, args)
+    except ValueError as exc:
+        parser.error(str(exc))
     spark = builder.getOrCreate()
     try:
         raw_df = spark.read.parquet(input_path)
@@ -286,8 +294,8 @@ def main():
         LoadCSVFiles(spark)
         GetGeometryParams(spark)
         srppac_df = Process(exploded_df, args.full, args.require)
-        result_df=Tracking(srppac_df,prm_df)
-        result_df.write.mode('overwrite').parquet(output_path)
+      #  result_df=Tracking(srppac_df,prm_df)
+        srppac_df.write.mode('overwrite').parquet(output_path)
     finally:
         spark.stop()
 
