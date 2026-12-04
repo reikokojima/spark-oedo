@@ -17,8 +17,8 @@ from pyspark.sql import functions as F
 from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibrator, constants, monotoneTableConverter,track
 from sparkOEDOModules.detectorProcs.srppac import srppacPosDqdx
 
-DETECTOR_NAMES = ["sr91","sr92"]
-PLANE_NAMES=["sr9"]
+DETECTOR_NAMES = ["sr91","sr92","src1","src2"]
+PLANE_NAMES=["sr9","src"] # tracking planes. sr9: sr91+sr92, src: src1+src2
 
 mapping_df = None
 tref_mapping_df = None
@@ -211,7 +211,9 @@ def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
 
     Returns
     -------
-    Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0.
+    Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0
+    and mean anode timing for each plane. Any multi-hit array makes the
+    plane timing null for that event.
 
     """
     if prm_df is None:
@@ -247,6 +249,36 @@ def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
             constants.ID_COLNAME,
             *[F.col(column).alias(plane + column) for column in ("x0", "y0", "a0", "b0")],
         )
+        timing_columns = [
+            column for column in srppac_df.columns
+            if column.startswith(plane) and column.endswith("a_timing")
+        ]
+        if timing_columns:
+            anode_timings = F.array(*[
+                F.coalesce(F.col(column), F.array()).cast("array<double>")
+                for column in timing_columns
+            ])
+            # A multi-hit detector invalidates the plane timing for the event.
+            has_multiple_hits = F.exists(
+                anode_timings, lambda hits: F.size(hits) > 1,
+            )
+            timings = F.filter(
+                F.flatten(anode_timings),
+                lambda value: value.isNotNull(),
+            )
+            mean_timing = F.when(
+                ~has_multiple_hits & (F.size(timings) > 0),
+                F.aggregate(timings, F.lit(0.0), lambda total, value: total + value)
+                / F.size(timings),
+            )
+            timing_df = srppac_df.select(
+                constants.ID_COLNAME,
+                mean_timing.alias(f"{plane}_timing"),
+            )
+            track_df = track_df.join(timing_df, on=[constants.ID_COLNAME], how="left")
+        else:
+            track_df = track_df.withColumn(f"{plane}_timing", F.lit(None).cast("double"))
+
         result_df = result_df.join(track_df, on=[constants.ID_COLNAME], how="left")
 
     return result_df
@@ -294,8 +326,8 @@ def main():
         LoadCSVFiles(spark)
         GetGeometryParams(spark)
         srppac_df = Process(exploded_df, args.full, args.require)
-      #  result_df=Tracking(srppac_df,prm_df)
-        srppac_df.write.mode('overwrite').parquet(output_path)
+        result_df=Tracking(srppac_df,prm_df)
+        result_df.write.mode('overwrite').parquet(output_path)
     finally:
         spark.stop()
 
