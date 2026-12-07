@@ -133,7 +133,7 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
 
     Returns
     -------
-    Output DataFrame containing reconstructed GetX/GetY positions.
+    Output DataFrame containing reconstructed GetX/GetY positions and anode timing/charge.
     Pass this DataFrame to Tracking() to add track parameters.
     """
 
@@ -201,6 +201,7 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
                         constants.ID_COLNAME,
                         *[f"{ppac}{axis}" for axis in ("GetX", "GetY")],
                     )
+            result_df = result_df.join(df_a, on=[constants.ID_COLNAME], how="left")
             if ppac == require:
                 dlppac_df = dlppac_df.join(result_df, on=[constants.ID_COLNAME], how="inner")
             else:
@@ -216,7 +217,10 @@ def Tracking(dlppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
 
     Returns
     -------
-    Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0.
+    Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0
+    and mean anode timing as <plane>_timing. Planes with at least three
+    detectors require three non-null timings; smaller planes require one.
+    Timing is null when too few timings are available or tracking rejects the event.
 
     """
     if prm_df is None:
@@ -253,11 +257,11 @@ def Tracking(dlppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
             *[F.col(column).alias(plane + column) for column in ("x0", "y0", "a0", "b0")],
         )
         result_df = result_df.join(track_df, on=[constants.ID_COLNAME], how="left")
-
     return result_df
 
  
 def main():
+    from sparkOEDOModules.procModules import gpu
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True,
@@ -266,6 +270,8 @@ def main():
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
     parser.add_argument('--full', help='output full time charge data', action='store_true')
     parser.add_argument('--require', help='required ppac name. Rows without this ppac column will be deleted')
+    parser.add_argument('--limit', help='limit the number of events to process', type=int)
+    gpu.add_arguments(parser)
     args = parser.parse_args()
     if args.partitions is not None and args.partitions < 1:
         parser.error('--partitions must be positive')
@@ -283,9 +289,15 @@ def main():
         builder = (builder.master(constants.MASTER)
                    .config('spark.driver.memory', '20g')
                    .config('spark.executor.memory', '20g'))
+    try:
+        builder = gpu.configure(builder, args)
+    except ValueError as exc:
+        parser.error(str(exc))
     spark = builder.getOrCreate()
     try:
         raw_df = spark.read.parquet(input_path)
+        if args.limit is not None:
+            raw_df = raw_df.limit(args.limit)
         if args.partitions is not None:
             raw_df = raw_df.repartition(args.partitions)
         exploded_df = DecodeRawData(spark, raw_df)

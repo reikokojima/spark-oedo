@@ -156,6 +156,7 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
     return detector_df
  
 def main():
+    from sparkOEDOModules.procModules import gpu
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -165,6 +166,8 @@ def main():
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
     parser.add_argument('--full', help='output full time charge data', action='store_true')
     parser.add_argument('--require', help='required detector name. Rows without this detector will be deleted in reduced output')
+    parser.add_argument('--limit', help='limit the number of events to process', type=int)
+    gpu.add_arguments(parser)
     args = parser.parse_args()
     if args.partitions is not None and args.partitions < 1:
         parser.error('--partitions must be positive')
@@ -180,11 +183,18 @@ def main():
     builder = SparkSession.builder.appName('DIADecode')
     if constants.SERVER_TYPE != 'aws':
         builder = (builder.master(constants.MASTER)
-                   .config('spark.driver.memory', '8g')
-                   .config('spark.executor.memory', '8g'))
+                   .config('spark.driver.memory', '20g')
+                   .config('spark.executor.memory', '20g'))
+    try:
+        builder = gpu.configure(builder, args)
+    except ValueError as exc:
+        parser.error(str(exc))
+        
     spark = builder.getOrCreate()
     try:
         raw_df = spark.read.parquet(input_path)
+        if args.limit is not None:
+            raw_df = raw_df.limit(args.limit)
         if args.partitions is not None:
             raw_df = raw_df.repartition(args.partitions)
         exploded_df = DecodeRawData(spark, raw_df)

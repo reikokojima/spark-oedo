@@ -17,8 +17,8 @@ from pyspark.sql import functions as F
 from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibrator, constants, monotoneTableConverter,track
 from sparkOEDOModules.detectorProcs.srppac import srppacPosDqdx
 
-DETECTOR_NAMES = ["sr91","sr92","src1","src2"]
-PLANE_NAMES=["sr9","src"] # tracking planes. sr9: sr91+sr92, src: src1+src2
+DETECTOR_NAMES = ["sr91","sr92","src1","src2","sr11","sr12"] # all detectors in the SRPPAC system
+PLANE_NAMES=["sr9","src","sr1"] # tracking planes. sr9: sr91+sr92, src: src1+src2
 
 mapping_df = None
 tref_mapping_df = None
@@ -212,8 +212,9 @@ def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
     Returns
     -------
     Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0
-    and mean anode timing for each plane. Any multi-hit array makes the
-    plane timing null for that event.
+    and mean anode timing as <plane>_timing. Planes with at least three
+    detectors require three non-null timings; smaller planes require one.
+    Any multi-hit array makes the plane timing null for that event.
 
     """
     if prm_df is None:
@@ -249,38 +250,8 @@ def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
             constants.ID_COLNAME,
             *[F.col(column).alias(plane + column) for column in ("x0", "y0", "a0", "b0")],
         )
-        timing_columns = [
-            column for column in srppac_df.columns
-            if column.startswith(plane) and column.endswith("a_timing")
-        ]
-        if timing_columns:
-            anode_timings = F.array(*[
-                F.coalesce(F.col(column), F.array()).cast("array<double>")
-                for column in timing_columns
-            ])
-            # A multi-hit detector invalidates the plane timing for the event.
-            has_multiple_hits = F.exists(
-                anode_timings, lambda hits: F.size(hits) > 1,
-            )
-            timings = F.filter(
-                F.flatten(anode_timings),
-                lambda value: value.isNotNull(),
-            )
-            mean_timing = F.when(
-                ~has_multiple_hits & (F.size(timings) > 0),
-                F.aggregate(timings, F.lit(0.0), lambda total, value: total + value)
-                / F.size(timings),
-            )
-            timing_df = srppac_df.select(
-                constants.ID_COLNAME,
-                mean_timing.alias(f"{plane}_timing"),
-            )
-            track_df = track_df.join(timing_df, on=[constants.ID_COLNAME], how="left")
-        else:
-            track_df = track_df.withColumn(f"{plane}_timing", F.lit(None).cast("double"))
-
         result_df = result_df.join(track_df, on=[constants.ID_COLNAME], how="left")
-
+        
     return result_df
     
  
@@ -295,6 +266,7 @@ def main():
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
     parser.add_argument('--full', help='output full time charge data', action='store_true')
     parser.add_argument('--require', help='required ppac name. Rows without this ppac column will be deleted')
+    parser.add_argument('--limit', help='limit the number of events to process', type=int)
     gpu.add_arguments(parser)
     args = parser.parse_args()
     if args.partitions is not None and args.partitions < 1:
@@ -320,6 +292,8 @@ def main():
     spark = builder.getOrCreate()
     try:
         raw_df = spark.read.parquet(input_path)
+        if args.limit is not None:
+            raw_df = raw_df.limit(args.limit)
         if args.partitions is not None:
             raw_df = raw_df.repartition(args.partitions)
         exploded_df = DecodeRawData(spark, raw_df)
