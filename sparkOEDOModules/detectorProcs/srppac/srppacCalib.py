@@ -116,6 +116,7 @@ def main():
                         help='input Parquet path, or a file stem under constants.DATA_PATH')
     parser.add_argument('--output', help='optional Parquet output for all calibration curves')
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
+    parser.add_argument('--limit', help='limit the number of events to process', type=int)
     parser.add_argument('--max-hit', type=int, default=8,
                         help='maximum hits per event (default: 8)')
     gpu.add_arguments(parser)
@@ -148,6 +149,8 @@ def main():
     df = None
     try:
         raw_df = spark.read.parquet(input_path)
+        if args.limit is not None:
+            raw_df = raw_df.limit(args.limit)
         if args.partitions is not None:
             raw_df = raw_df.repartition(args.partitions)
         exploded_df = DecodeRawData(spark, raw_df)
