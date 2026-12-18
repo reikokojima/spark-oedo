@@ -18,7 +18,7 @@ from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibr
 from sparkOEDOModules.detectorProcs.srppac import srppacPosDqdx
 
 DETECTOR_NAMES = ["sr91","sr92","src1","src2","sr11","sr12"] # all detectors in the SRPPAC system
-PLANE_NAMES=["sr9","src","sr1"] # tracking planes. sr9: sr91+sr92, src: src1+src2
+PLANE_NAMES=["sr9","src","sr1"] # tracking planes. sr9: sr91+sr92, src: src1+src2, sr1: sr11+sr12
 
 mapping_df = None
 tref_mapping_df = None
@@ -137,6 +137,9 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
 
     if mapping_df == None:
         print("Call LoadCSVFiles() before calling Process()")
+        return
+    if prm_df == None:
+        print("Call GetGeometryParams() before calling Process()")
         return
 
     # Map tref channels first
