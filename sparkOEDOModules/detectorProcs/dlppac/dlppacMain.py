@@ -21,8 +21,10 @@ from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibr
 from sparkOEDOModules.detectorProcs.dlppac import dlppacPos
 
 # ReadMapCSV matches category prefixes, including all signals of each PPAC.
-DETECTOR_NAMES = ["f31A", "f31B", "f32A", "f32B","fe71","fe81"]
-PLANE_NAMES=["f3"]
+#DETECTOR_NAMES = ["f31A", "f31B", "f32A", "f32B","f41","f51A", "f51B", "f52A", "f52B","f61","fe71","fe72","fe81"]
+DETECTOR_NAMES = ["f61","fe71","fe72","fe81"]
+#DETECTOR_NAMES = ["f31A", "f31B", "f32A", "f32B","f41","f51A", "f51B", "f52A", "f52B"]
+PLANE_NAMES=["f3","f5"]
 
 mapping_df = None
 tref_mapping_df = None
@@ -103,15 +105,23 @@ def GetGeometryParams(spark: SparkSession) -> DataFrame:
     "name" should start with "PLANE_NAMES".
     """
     global prm_df
-    columns=["name","ns2mm","xy_offset","ns_offset","pos_offset","exchange","reflectx","geometry"]
+    columns=["name","ns2mm","delay_offset","line_offset","xy_offset","exchange","reflectx","geometry"]
 
-    detprm = [["f31A",[1.242,-1.231],[0.46,-1.06],[-4.91,-3.63],[1.05,0.0,],0, 0,[-4.3,4.3,-14.4]],
-        ["f31B",[1.259,-1.246],[1.07,-0.51],[-11.51,16.34],[0.57,0.0], 0, 0,[4.3,-4.3,14.4]],
-        ["f32A",[1.241,-1.237],[1.37,-0.21],[6.3435,9.3776],[1.98,0.0], 0, 0,[ -4.3,4.3,875.6]],
-        ["f32B",[1.236,-1.232],[1.2,-0.27], [5.0054,7.6443],[1.76,0.0], 0, 0,[  4.3,-4.3,904.4]],
-        ["fe71",[1.212,1.228],[-1.24775,-0.985438],[0.0,0.0],[0.0,0.0],0, 0,[ -4.3,4.3,182.8]],
-        ["fe72",[1.257,1.257],[0.05,0.04], [0.0,0.0],[0.0,0.0], 0, 0,[ -4.3,4.3,502.8]],
-        ["fe81",[1.226,1.221],[0.75,0.63],[0.0,0.0],[0.0,0.0], 0, 0,[ -4.3,4.3,182.8]]
+    detprm = [
+        #prm/dlppac/dlppac.prm.sakura01.yaml
+        ["f31A",[0.1218,-0.1248],[0.6,-1.04],[0.0,0.0],[1.05,0.0], 0, 0,[-4.3, 4.3,-14.4]],
+        ["f31B",[0.1244,-0.1221],[0.55,-0.59],[0.0,0.0],[0.57,0.0], 0, 0,[ 4.3,-4.3, 14.4]],
+        ["f32A",[0.1226,-0.1234],[1.4,-0.53],[0.0,0.0], [1.98,0.0], 0, 0,[-4.3, 4.3, 875.6]],
+        ["f32B",[0.1225,-0.1224],[1.04,-0.93],[0.0,0.0],[1.76,0.0], 0, 0,[ 4.3,-4.3, 904.4]],
+        ["f41", [0.1242,0.1223], [0.95,0.17],[0.0,0.0], [-3.12,0.0],0, 0,[ 4.3,-4.3, 100.8]],
+        ["f51A",[0.1228,-0.123], [0.95,-0.35],[0.0,0.0],[0.0,0.0],  0, 1,[-4.3, 4.3,-414.4]],
+        ["f51B",[0.1231,-0.1243],[1.18,-0.41],[0.0,0.0],[0.0,0.0],  0, 1,[ 4.3,-4.3,-385.6]],
+        ["f52A",[0.1214,-0.1221],[1.37,-0.58],[0.0,0.0],[-0.15,0.0],0, 1,[-4.3, 4.3, 235.6]],
+        ["f52B",[0.122,-0.123],  [1.52,-0.33],[0.0,0.0],[0.0,0.0],  0, 1,[ 4.3,-4.3, 264.4]],
+        ["f61", [0.122,-0.1219],[0.92,-0.62], [0.0,0.0],[-0.63,0.0],0, 0,[-4.3,4.3,85.6]],
+        ["fe71",[1.24,1.242], [0.92,1.58],[-9.119,2.9301],[0.0,0.0],0, 0,[-4.3,4.3,182.8]],
+        ["fe72",[1.257,1.257],[0.05,0.04],[4.02,0.661],[0.87,0.0],  0, 0,[-4.3,4.3,502.8]],
+        ["fe81",[1.226,1.221],[0.75,0.63],[0.21,2.17], [0.0,0.0],   0, 0,[-4.3,4.3,-880.85]]
         ]
     detprm = [
         [[float(value) for value in values] if isinstance(values, (list, tuple)) else values
@@ -162,14 +172,13 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
     )
     df = df.withColumn("rank", F.row_number().over(hit_window))
     df = df.filter(F.col("rank") == 1).drop("rank")
-    ch2ns=0.09765627 # channel to ns conversion factor
+    ch2ns=0.09765627
     df = calibrator.ToFloat(df,"charge", 0, ch2ns)
     df = calibrator.ToFloat(df,"timing", 0, ch2ns)
-
     dlppac_df = rawDF.select(constants.ID_COLNAME).dropDuplicates([constants.ID_COLNAME])
 
     for ppac in DETECTOR_NAMES:
-        df_a = df.filter(F.col("cat") == ppac+"a")
+        df_a  = df.filter(F.col("cat") == ppac+"a")
         df_x1 = df.filter(F.col("cat") == ppac+"x1")
         df_x2 = df.filter(F.col("cat") == ppac+"x2")
         df_y1 = df.filter(F.col("cat") == ppac+"y1")
@@ -304,8 +313,8 @@ def main():
         LoadCSVFiles(spark)
         GetGeometryParams(spark)
         dlppac_df = Process(exploded_df, args.full, args.require)
-        result_df=Tracking(dlppac_df,prm_df)
-        result_df.write.mode('overwrite').parquet(output_path)
+#        result_df=Tracking(dlppac_df,prm_df)
+        dlppac_df.write.mode('overwrite').parquet(output_path)
     finally:
         spark.stop()
 

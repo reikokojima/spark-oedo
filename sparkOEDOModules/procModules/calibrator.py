@@ -7,6 +7,7 @@ def ToFloat(dataFrame: DataFrame, colName: str, p0: float = 0., p1: float = 1.) 
     """
     Add uniform random numbers (0,1) to the integer column, 'colName' and replace it with
     float column. Scaling and offseting can be added by (p0, p1) arguments.
+    Null values are preserved and skipped during conversion.
     
     :param dataFrame: Input DataFrame with the integer columns.
     :param colName: The name of the integer column in dataFrame.
@@ -17,7 +18,7 @@ def ToFloat(dataFrame: DataFrame, colName: str, p0: float = 0., p1: float = 1.) 
  
     float_df = dataFrame.withColumn(
         colName,
-        p0 + p1 * (F.col(colName) + F.rand())
+        F.when(F.col(colName).isNotNull(), p0 + p1 * (F.col(colName) + F.rand()))
     )
 
     return float_df

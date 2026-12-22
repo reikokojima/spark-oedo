@@ -184,7 +184,6 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
         #.withColumnRenamed("charge", det+"_charge").withColumnRenamed("timing", det+"_timing")
         dl_df=dl_df.join(det_df, constants.ID_COLNAME, how="left").select(constants.ID_COLNAME, det+"_id", det+"_dl")
         mwdc_df = mwdc_df.join(dl_df, constants.ID_COLNAME, how="left")
-
     ##################### Find positions from id and dl values ############### 
     ssr_max = float("inf")
     final_df = mwdcFindLR.FindTrack(mwdc_df, prm_df, ssr_max)
@@ -192,11 +191,13 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
     final_df = final_df.select(
         constants.ID_COLNAME,
         *[F.col(plane_name + column)
-          for plane_name in plane_names for column in ("GetX", "GetY","SSR")],
+          for plane_name in plane_names for column in ("GetX", "GetY", "SSR")],
     )
+    temp_df=mwdc_df.select(constants.ID_COLNAME,"dca1x_id","dca1y_id","dca2x_id","dca2y_id")
+    final_df=final_df.join(temp_df,constants.ID_COLNAME,how="left")
     return final_df
 
-def Tracking(mwdc_df: DataFrame, prm_df: DataFrame) -> DataFrame:
+def Tracking(final_df: DataFrame, prm_df: DataFrame) -> DataFrame:
     """Add track parameters for each prefix in PLANE_NAMES.
     Parameters
     ----------
@@ -214,10 +215,10 @@ def Tracking(mwdc_df: DataFrame, prm_df: DataFrame) -> DataFrame:
     if prm_df is None:
         raise ValueError("Call GetGeometryParams() or pass prm_df before Tracking()")
     
-    result_df = mwdc_df
+    result_df = final_df
     for plane in PLANE_NAMES:
         position_columns = [
-            column for column in mwdc_df.columns
+            column for column in final_df.columns
             if column.startswith(plane) and column.endswith(("GetX", "GetY"))
         ]
         if not position_columns:
@@ -235,7 +236,7 @@ def Tracking(mwdc_df: DataFrame, prm_df: DataFrame) -> DataFrame:
             raise ValueError(f"Plane {plane!r} requires 2 or 4 GetX columns; found {len(x_names)}")
 
         # track.py expects <detector>X/Y rather than <detector>GetX/GetY.
-        detector_df = mwdc_df.select(
+        detector_df = final_df.select(
             constants.ID_COLNAME,
             *[F.col(column).alias(column[:-4] + column[-1]) for column in position_columns],
         )
