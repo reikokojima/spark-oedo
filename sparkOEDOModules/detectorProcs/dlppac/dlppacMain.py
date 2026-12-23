@@ -21,8 +21,8 @@ from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibr
 from sparkOEDOModules.detectorProcs.dlppac import dlppacPos
 
 # ReadMapCSV matches category prefixes, including all signals of each PPAC.
-#DETECTOR_NAMES = ["f31A", "f31B", "f32A", "f32B","f41","f51A", "f51B", "f52A", "f52B","f61","fe71","fe72","fe81"]
-DETECTOR_NAMES = ["f61","fe71","fe72","fe81"]
+DETECTOR_NAMES = ["f31A", "f31B", "f32A", "f32B","f41","f51A", "f51B", "f52A", "f52B","f61","fe81"]
+#DETECTOR_NAMES = ["f61","fe71","fe72","fe81"]
 #DETECTOR_NAMES = ["f31A", "f31B", "f32A", "f32B","f41","f51A", "f51B", "f52A", "f52B"]
 PLANE_NAMES=["f3","f5"]
 
@@ -313,8 +313,8 @@ def main():
         LoadCSVFiles(spark)
         GetGeometryParams(spark)
         dlppac_df = Process(exploded_df, args.full, args.require)
-#        result_df=Tracking(dlppac_df,prm_df)
-        dlppac_df.write.mode('overwrite').parquet(output_path)
+        result_df=Tracking(dlppac_df,prm_df)
+        result_df.write.mode('overwrite').parquet(output_path)
     finally:
         spark.stop()
 
