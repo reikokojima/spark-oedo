@@ -17,54 +17,45 @@ def srppacPosDqdx(dataFrame: DataFrame, c0UDF: Callable[[Column],Column], max_hi
     stripWidth: strip width of the PPAC
     detOffset: Offset of the detector position (default: 0)
     turned: A flag for flipping the axis (default: False)
-    isStreamin: A flag for streaming (required for watermarking)
 
     Returns
     -------
-    Dataframe with event ID, position, hit count (rank), and converted charge ratio
+    DataFrame with event ID, position and converted charge ratio
     """
-    # Step 1: Identify c0, c1, id0, id1 for each event_id
-    # Define a window partition by event_id and order by charge descending
-    window_spec = Window.partitionBy(constants.ID_COLNAME).orderBy(F.desc("charge"))
-
-    # Find the largest and second largest value within each event_id
-    df_with_c0_c1 = dataFrame.withColumn("rank", F.row_number().over(window_spec)) \
-        .withColumn("c0", F.when(F.col("rank") == 1, F.col("charge")).otherwise(None)) \
-        .withColumn("t0", F.when(F.col("rank") == 1, F.col("timing")).otherwise(None)) \
-        .withColumn("id0", F.when(F.col("rank") == 1, F.col("id")).otherwise(None)) \
-        .withColumn("c1", F.when(F.col("rank") == 2, F.col("charge")).otherwise(None)) \
-        .withColumn("t1", F.when(F.col("rank") == 2, F.col("timing")).otherwise(None)) \
-        .withColumn("id1", F.when(F.col("rank") == 2, F.col("id")).otherwise(None))
-
-    # Use groupBy and agg to collect the largest and second-largest values for each event_id
-    df_with_c0_c1 = df_with_c0_c1.groupBy(constants.ID_COLNAME).agg(
-        F.max("c0").alias("c0"),
-        F.max("c1").alias("c1"),
-        F.max("id0").alias("id0"),
-        F.max("id1").alias("id1"),
-        # The largest row number is the total hit count for this event.
-        F.max("rank").alias("rank")
+    pairs = peak_pairs(dataFrame, max_hit, [constants.ID_COLNAME])
+    pairs = pairs.withColumn("c0c1_conv", c0UDF(F.col("c0c1")))
+    pos = position_column(
+        F.col("id0"), F.col("id1"), F.col("c0c1_conv"), center, stripWidth, detOffset, turned
     )
+    return pairs.select(constants.ID_COLNAME, pos.alias("pos"), "c0c1_conv")
 
-    # Step 2: select hitsize and id series
-    df_hitid=df_with_c0_c1.filter(F.col("rank")<=max_hit)
-    df_hitid=df_hitid.filter(F.abs(F.col("id0")-F.col("id1"))==1)
 
-    # Step 3: Implement the calculation for "pos"
-    df_hitid = df_hitid.withColumn("c0c1",(F.col("c0") - F.col("c1")) / (F.col("c0") + F.col("c1")))
-    df_hitid = df_hitid.withColumn("c0c1_conv", c0UDF(F.col("c0c1")))
-    df_with_pos = df_hitid.withColumn(
-        "pos",
-        (F.when(F.lit(turned), -1).otherwise(1)) *
-        (
-            (
-                F.col("id0") - F.lit(center) + (1 - F.col("c0c1_conv")) *
-                (F.when(F.col("id0") < F.col("id1"), 1).otherwise(-1)) * 0.5
-            ) * F.lit(stripWidth) - F.lit(detOffset)
-        )
+def peak_pairs(hits: DataFrame, max_hit: int, group_columns: list[str]) -> DataFrame:
+    """Select the two largest charges per group and require adjacent strips."""
+    window = Window.partitionBy(*group_columns).orderBy(F.desc("charge"))
+    ranked = hits.withColumn("rank", F.row_number().over(window))
+
+    # Count all hits, including those with a missing trailing edge.
+    pairs = ranked.groupBy(*group_columns).agg(
+        F.max(F.when(F.col("rank") == 1, F.col("charge"))).alias("c0"),
+        F.max(F.when(F.col("rank") == 2, F.col("charge"))).alias("c1"),
+        F.max(F.when(F.col("rank") == 1, F.col("id"))).alias("id0"),
+        F.max(F.when(F.col("rank") == 2, F.col("id"))).alias("id1"),
+        F.max("rank").alias("hit_count"),
     )
+    pairs = pairs.filter(
+        (F.col("hit_count") <= max_hit) & (F.abs(F.col("id0") - F.col("id1")) == 1)
+    )
+    c0, c1 = F.col("c0"), F.col("c1")
+    return pairs.withColumn("c0c1", (c0 - c1) / (c0 + c1))
 
-    # Select the desired columns along with the new "pos" column
-    df_final = df_with_pos.select(constants.ID_COLNAME, "pos","c0c1_conv")
 
-    return df_final
+def position_column(
+    id0: Column, id1: Column, converted: Column, center: float,
+    strip_width: float, offset: float, turned: bool,
+) -> Column:
+    """Interpolate from the highest-charge strip towards its neighbour."""
+    direction = F.when(id0 < id1, 1).otherwise(-1)
+    strip = id0 - center + (1 - converted) * direction * 0.5
+    position = strip * strip_width - offset
+    return -position if turned else position

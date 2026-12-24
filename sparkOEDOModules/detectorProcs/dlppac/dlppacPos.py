@@ -1,9 +1,56 @@
 """Position reconstruction from DLPPAC timing differences."""
 
-from pyspark.sql import DataFrame
+from typing import NamedTuple
+
+from pyspark.sql import Column, DataFrame, Row
 from pyspark.sql import functions as F
 
 from sparkOEDOModules.procModules import constants
+
+
+class AxisColumns(NamedTuple):
+    signal: str
+    coordinate: str
+    complete: Column
+    difference: Column
+    total: Column
+    position: Column
+
+    def columns(self, prefix: str = "") -> tuple[Column, Column, Column]:
+        axis = self.signal.upper()
+        return (
+            self.difference.alias(f"{prefix}dT{axis}"),
+            self.total.alias(f"{prefix}T{axis}sum"),
+            self.position.alias(f"{prefix}Get{self.coordinate}"),
+        )
+
+
+def position_columns(ppac: str, param: Row) -> tuple[AxisColumns, AxisColumns]:
+    """Calibrate signal pairs in ns, then apply coordinate corrections in mm."""
+    def calibrated_axis(signal: str, index: int) -> AxisColumns:
+        first = F.col(f"{ppac}{signal}1_timing")
+        second = F.col(f"{ppac}{signal}2_timing")
+        difference = first - second + param.delay_offset[index] - param.line_offset[index]
+
+        return AxisColumns(
+            signal=signal,
+            coordinate=signal.upper(),
+            complete=first.isNotNull() & second.isNotNull(),
+            difference=difference,
+            total=first + second,
+            position=difference * param.ns2mm[index] * 0.5,
+        )
+
+    x = calibrated_axis("x", 0)
+    y = calibrated_axis("y", 1)
+    # Keep dTX/dTY and the timing sums named after their original signals.
+    if param.exchange:
+        x, y = y._replace(coordinate="X"), x._replace(coordinate="Y")
+    if param.reflectx:
+        x = x._replace(position=-x.position)
+    x = x._replace(position=x.position - param.xy_offset[0])
+    y = y._replace(position=y.position - param.xy_offset[1])
+    return x, y
 
 
 def dlppacPos(
@@ -22,7 +69,7 @@ def dlppacPos(
     Signal columns are prefixed with ppac; position columns are GetX/GetY.
     An axis requires both of its timing signals. With exchange enabled,
     the Y timing pair supplies GetX and the X timing pair supplies GetY.
-    Geometry offsets are applied when reflectx is enabled, as in Process().
+    Output offsets are subtracted after axis exchange and X reflection.
     """
     parameters = prm_df.filter(F.col("name") == ppac).select(
         "ns2mm", "delay_offset", "line_offset","xy_offset", "exchange", "reflectx", "geometry"
@@ -45,28 +92,12 @@ def dlppacPos(
     df_y1 = rename_signal(df_y1, "y1")
     df_y2 = rename_signal(df_y2, "y2")
 
-    df_x = df_x1.join(df_x2, on=[constants.ID_COLNAME], how="inner")
-    df_y = df_y1.join(df_y2, on=[constants.ID_COLNAME], how="inner")
-
-    df_x = df_x.withColumn("dTX",F.col(f"{ppac}x1_timing") - F.col(f"{ppac}x2_timing") + param.delay_offset[0]-param.line_offset[0])\
-        .withColumn("TXsum", F.col(f"{ppac}x1_timing") + F.col(f"{ppac}x2_timing"))
-    df_y = df_y.withColumn("dTY",F.col(f"{ppac}y1_timing") - F.col(f"{ppac}y2_timing") + param.delay_offset[1]-param.line_offset[1])\
-        .withColumn("TYsum", F.col(f"{ppac}y1_timing") + F.col(f"{ppac}y2_timing"))
-
-    if param.exchange:
-        # Exchange the axis frames so each expression uses its own timing pair.
-        df_x, df_y = df_y, df_x
-        df_x = df_x.withColumn("GetX", F.col("dTY") * param.ns2mm[1] * 0.5 - param.xy_offset[1] )
-        df_y = df_y.withColumn("GetY", F.col("dTX") * param.ns2mm[0] * 0.5 - param.xy_offset[0] )
-    else:
-        df_x = df_x.withColumn("GetX", F.col("dTX") * param.ns2mm[0] * 0.5 - param.xy_offset[0] )
-        df_y = df_y.withColumn("GetY", F.col("dTY") * param.ns2mm[1] * 0.5 - param.xy_offset[1] )
-
-    if param.reflectx:
-        df_x = df_x.withColumn("GetX", -F.col("GetX"))
-    else:
-        df_x = df_x.withColumn("GetX", F.col("GetX"))
-
- 
-
-    return df_x, df_y
+    pairs = {
+        "x": df_x1.join(df_x2, on=[constants.ID_COLNAME], how="inner"),
+        "y": df_y1.join(df_y2, on=[constants.ID_COLNAME], how="inner"),
+    }
+    x, y = position_columns(ppac, param)
+    return (
+        pairs[x.signal].select("*", *x.columns()),
+        pairs[y.signal].select("*", *y.columns()),
+    )

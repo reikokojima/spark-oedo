@@ -3,6 +3,12 @@ from pyspark.sql import Column, DataFrame
 from typing import Callable
 from sparkOEDOModules.procModules import constants
 
+
+def drift_length_column(timing: Column, converter: Callable[[Column], Column], cellsize: float) -> Column:
+    """Convert drift time to distance in mm for one measurement plane."""
+    return converter(timing) * F.lit(cellsize) / 2
+
+
 def mwdcdt2dl(dataFrame: DataFrame, c0UDF: Callable[[Column],Column], cellsize: float):
     """
     Calculate position from MWDC raw data
@@ -17,9 +23,5 @@ def mwdcdt2dl(dataFrame: DataFrame, c0UDF: Callable[[Column],Column], cellsize: 
     -------
     Dataframe with event ID, hit id position and drift length
     """
-    df_dl = dataFrame.withColumn("dl", c0UDF(F.col("timing"))*F.lit(cellsize)/2)
-
-    # Select the desired columns along with the new "pos" column
-    df_final = df_dl.select(constants.ID_COLNAME, "dl")
-
-    return df_final
+    dl = drift_length_column(F.col("timing"), c0UDF, cellsize)
+    return dataFrame.select(constants.ID_COLNAME, dl.alias("dl"))

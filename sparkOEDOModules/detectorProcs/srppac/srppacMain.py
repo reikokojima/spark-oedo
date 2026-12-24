@@ -1,20 +1,25 @@
-"""SRPPAC processor with V1190 segment decoding.
+"""SRPPAC processor with grouped hit arrays and shared position reconstruction.
 
 Input: RIDF segment Parquet (event_number, dev, fp, det, mod, binary data),
-or the decoded segdata/hits format accepted by srppacMain.py.
+or decoded segdata/hits Parquet.
 Raw RIDF files and block_data Parquet must first be converted to segments.
 
 Run from the repository root with the spark-oedo environment active::
 
-    python -m sparkOEDOModules.detectorProcs.srppac.srppacMain \
-        --input /path/to/run_segdata --full
+    python -m sparkOEDOModules.detectorProcs.srppac.srppacMain_test \
+        --input /path/to/run_segdata.parquet --full
 
 Configure the Scala decoder JAR in the environment before starting Spark.
+The default output suffix is _srppac_test.parquet. In notebooks, call
+ReleaseCache() after the final action on the result of Process() or Tracking().
 """
-from pyspark.sql.types import BinaryType
-from pyspark.sql import SparkSession, DataFrame
+from pyspark import StorageLevel
+from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
-from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibrator, constants, monotoneTableConverter,track
+from pyspark.sql.types import BinaryType
+from sparkOEDOModules.procModules import (
+    calibrator, constants, manipulation, mapper, monotoneTableConverter, tot, track, tref,
+)
 from sparkOEDOModules.detectorProcs.srppac import srppacPosDqdx
 
 DETECTOR_NAMES = ["sr91","sr92","src1","src2","sr11","sr12"] # all detectors in the SRPPAC system
@@ -23,6 +28,9 @@ PLANE_NAMES=["sr9","src","sr1"] # tracking planes. sr9: sr91+sr92, src: src1+src
 mapping_df = None
 tref_mapping_df = None
 udf_dict = {}
+prm_df = None
+_persisted: list[DataFrame] = []
+
 
 def LoadCSVFiles(spark: SparkSession):
     """
@@ -40,13 +48,10 @@ def LoadCSVFiles(spark: SparkSession):
         new_udfs = {}
         for det in DETECTOR_NAMES:
             new_udfs[det + '_xc0'] = monotoneTableConverter.getConverterUDF(
-                #spark, 'srppac/' + det + '_xc0.csv')
                 spark, 'srppac/dqdx_' + det + 'x.csv')
             new_udfs[det + '_yc0'] = monotoneTableConverter.getConverterUDF(
-                #spark, 'srppac/' + det + '_yc0.csv')
                 spark, 'srppac/dqdx_' + det + 'y.csv')
         mapping_df, tref_mapping_df, udf_dict = new_mapping, new_tref, new_udfs
-
 
 
 def DecodeRawData(spark: SparkSession, rawDF: DataFrame) -> DataFrame:
@@ -92,6 +97,7 @@ def DecodeRawData(spark: SparkSession, rawDF: DataFrame) -> DataFrame:
         F.col("_srppac_hit.edge").alias("edge"),
     )
 
+
 def GetGeometryParams(spark: SparkSession) -> DataFrame:
     """
     Get geometry and calibration parameters for a given detector
@@ -107,102 +113,172 @@ def GetGeometryParams(spark: SparkSession) -> DataFrame:
     "name" should start with "PLANE_NAMES".
     """
     global prm_df
-    detprm = [["sr91",[0.0,0.0],[-4.3,4.3,122.5]], ["sr92",[0.0,0.0],[-4.3,4.3,541.0]],
-              ["src1",[50.0,0.0],[-4.3,4.3,-1962.0]], ["src2",[50.0,0.0],[-4.3,4.3,-1462.0]],
-              ["sr11",[0.0,0.0],[-4.3,4.3,-560.8]], ["sr12",[0.0,0.0],[-4.3,4.3,-210.8]]]
+    columns = ["name", "offset", "geometry"]
+
     detprm = [
-        [name, [float(value) for value in offset], [float(value) for value in geometry]]
-        for name, offset, geometry in detprm
+        ["sr91", [0.0, 0.0],  [-4.3, 4.3,   122.5]],
+        ["sr92", [0.0, 0.0],  [-4.3, 4.3,   541.0]],
+        ["src1", [50.0, 0.0], [-4.3, 4.3, -1962.0]],
+        ["src2", [50.0, 0.0], [-4.3, 4.3, -1462.0]],
+        ["sr11", [0.0, 0.0],  [-4.3, 4.3,  -560.8]],
+        ["sr12", [0.0, 0.0],  [-4.3, 4.3,  -210.8]],
     ]
-    prm_df = spark.createDataFrame(
-        detprm, "name string, offset array<double>, geometry array<double>"
-    )
+
+    detprm = [
+        [[float(value) for value in values] if isinstance(values, (list, tuple)) else values
+         for values in row]
+        for row in detprm
+    ]
+    prm_df = spark.createDataFrame(detprm, columns)
     return prm_df
 
 
-def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
-    """
-    Main processor function for SRPPAC detectors
+def ReleaseCache() -> None:
+    """Process() の結果を使い終わったら、保存した中間データを解放する。"""
+    while _persisted:
+        _persisted.pop().unpersist(blocking=True)
 
-    Parameters
-    ----------
-    rawDF: Input rawdata DataFrame
-    full: Flag for full outputs
-    require: Only include rows with column "require" is not null
 
-    Returns
-    -------
-    Output DataFrame
-    """
+def _aggregate_signals(hits: DataFrame, full: bool) -> DataFrame:
+    """全検出器のヒット配列をイベント単位でまとめて作る。"""
+    signals = ("a", "x", "y") if full else ("a",)
+    if not full:
+        hits = hits.filter(F.col("cat").endswith("a"))
 
-    if mapping_df == None:
+    # ID・時刻・電荷の対応を保ったまま、集約後に各配列をID・時刻順に並べる。
+    hit = F.struct("id", "timing", "charge")
+    columns = []
+    for ppac in DETECTOR_NAMES:
+        for signal in signals:
+            category = ppac + signal
+            selected = F.when(F.col("cat") == category, hit)
+            columns.append(F.sort_array(F.collect_list(selected)).alias(category))
+
+    return hits.groupBy(constants.ID_COLNAME).agg(*columns)
+
+
+def _signal_columns(category: str, *, valid: Column | None = None) -> list[Column]:
+    """信号がなければ null、電荷だけが全て欠損なら charge は空配列にする。"""
+    hits = F.col(category)
+    has_hits = F.size(hits) > 0
+    if valid is not None:
+        has_hits = has_hits & valid
+
+    # 通常版の collect_list と同じく、各項目の null は配列から除く。
+    metrics = ("timing", "charge") if category.endswith("a") else ("id", "timing", "charge")
+    columns = []
+    for metric in metrics:
+        values = F.array_compact(hits[metric])
+        columns.append(F.when(has_hits, values).alias(f"{category}_{metric}"))
+    return columns
+
+
+def _full_output_columns(ppac: str) -> list[Column]:
+    columns = _signal_columns(ppac + "a")
+    for axis in ("x", "y"):
+        columns.extend(_signal_columns(ppac + axis))
+        columns.append(F.col(ppac + axis + "_pos"))
+    return columns
+
+
+def _short_output_columns(ppac: str) -> list[Column]:
+    # 通常版と同じく、Xが求まらない検出器はYとアノードも欠損扱いにする。
+    x = F.col(ppac + "x_pos")
+    y = F.col(ppac + "y_pos")
+    has_x = x.isNotNull()
+    columns = [x, F.when(has_x, y).alias(ppac + "y_pos")]
+    columns.extend(_signal_columns(ppac + "a", valid=has_x))
+    return columns
+
+
+def Process(rawDF: DataFrame, full: bool, require: str | None) -> DataFrame:
+    """Build one row per event. Call ReleaseCache() after the final Spark action."""
+    if mapping_df is None:
         print("Call LoadCSVFiles() before calling Process()")
         return
-    if prm_df == None:
+    if prm_df is None:
         print("Call GetGeometryParams() before calling Process()")
         return
 
-    # Map tref channels first
-    tref_df = tref.Tref(rawDF, tref_mapping_df)
+    events = rawDF.select(constants.ID_COLNAME).distinct()
+    if not DETECTOR_NAMES:
+        return events
+    offsets = {row.name: row.offset for row in prm_df.select("name", "offset").collect()}
 
-    # Generate timecharge dataframes
-    df = mapper.Map(rawDF, mapping_df, [constants.ID_COLNAME,"cat","value","id","edge","dev","fp","det","geo"])
-    df = tref.SubtractTref(df,tref_df) # Tref subtraction
-    df = manipulation.Validate(df,[-100000,100000])
-         # Flip edge for cathode signals (trailingComesFirst=True)
-    df = df.withColumn("edge", F.when(F.col("cat").endswith("a"), F.col("edge")).otherwise(1-F.col("edge")))
-    df = tot.Tot(df)
-    df = calibrator.ToFloat(df,"charge", 0, 0.09765627)
-    df = calibrator.ToFloat(df,"timing", 0, 0.09765627)
-    srppac_df = rawDF.select(constants.ID_COLNAME).dropDuplicates([constants.ID_COLNAME])
+    # チャンネルを割り当て、参照時刻を引いて有効範囲内のヒットを選ぶ。
+    reference = tref.Tref(rawDF, tref_mapping_df)
+    hits = mapper.Map(rawDF, mapping_df, [
+        constants.ID_COLNAME, "cat", "value", "id", "edge", "dev", "fp", "det", "geo",
+    ])
+    hits = tref.SubtractTref(hits, reference)
+    hits = manipulation.Validate(hits, [-100000, 100000])
 
-    for ppac in DETECTOR_NAMES:
-        offset = prm_df.filter(F.col("name") == ppac).select("offset").first()["offset"]
-        df_a = df.filter(F.col("cat") == ppac+"a")
-        df_x = df.filter(F.col("cat") == ppac+"x")
-        df_y = df.filter(F.col("cat") == ppac+"y")
-        pos_x = srppacPosDqdx.srppacPosDqdx(df_x,udf_dict[ppac+"_xc0"],8,46.5,2.55,offset[0],True)
-        pos_y = srppacPosDqdx.srppacPosDqdx(df_y,udf_dict[ppac+"_yc0"],8,28.5,2.58,offset[1],True)
-        pos_x = pos_x.select(constants.ID_COLNAME,F.col("pos").alias(ppac+"x_pos"))
-        pos_y = pos_y.select(constants.ID_COLNAME,F.col("pos").alias(ppac+"y_pos"))
-        # Fill event data into an array per event and add the ppac name to the column name
-        if full:
-            # Full output
-            df_a = df_a.groupBy(constants.ID_COLNAME).agg(
-                F.collect_list("timing").alias(ppac+"a_timing"),
-                F.collect_list("charge").alias(ppac +"a_charge")
-            )
-            df_x = df_x.groupBy(constants.ID_COLNAME).agg(
-                F.collect_list("id").alias(ppac+"x_id"),
-                F.collect_list("timing").alias(ppac+"x_timing"),
-                F.collect_list("charge").alias(ppac +"x_charge")
-            )
-            df_x = df_x.join(pos_x, [constants.ID_COLNAME], how="left")
-            df_y = df_y.groupBy(constants.ID_COLNAME).agg(
-                F.collect_list("id").alias(ppac+"y_id"),
-                F.collect_list("timing").alias(ppac+"y_timing"),
-                F.collect_list("charge").alias(ppac +"y_charge")
-            )
-            df_y = df_y.join(pos_y, [constants.ID_COLNAME], how="left")
-            # join to the final output data frame
-            srppac_df = srppac_df.join(df_a, on=[constants.ID_COLNAME], how="left")
-            srppac_df = srppac_df.join(df_x, on=[constants.ID_COLNAME], how="left")
-            srppac_df = srppac_df.join(df_y, on=[constants.ID_COLNAME], how="left")
-        else:
-            # Short output
-            df_a = df_a.groupBy(constants.ID_COLNAME).agg(
-                F.collect_list("timing").alias(ppac+"a_timing"),
-                F.collect_list("charge").alias(ppac +"a_charge")
-            )
-            pos_x = pos_x.filter(F.col(ppac+"x_pos").isNotNull())
-            result_df = pos_x.join(pos_y, [constants.ID_COLNAME], how="left")
-            result_df = result_df.join(df_a, [constants.ID_COLNAME], how="left")
-            if ppac == require:
-                srppac_df = srppac_df.join(result_df, [constants.ID_COLNAME], how="inner")
+    # カソードはアノードとエッジの極性が逆。
+    anode = F.col("cat").endswith("a")
+    hits = hits.withColumn("edge", F.when(anode, F.col("edge")).otherwise(1 - F.col("edge")))
+    hits = tot.Tot(hits)
+    hits = calibrator.ToFloat(hits, "charge", 0, 0.09765627)
+    hits = calibrator.ToFloat(hits, "timing", 0, 0.09765627)
+
+    # ヒットは配列と位置計算で、位置は出力と各測定面のTrackingで再利用する。
+    hits = hits.persist(StorageLevel.MEMORY_AND_DISK)
+    cached = [hits]
+    try:
+        signals = _aggregate_signals(hits, full)
+
+        # 全検出器のカソードから、イベント・軸ごとに電荷上位の隣接ペアを選ぶ。
+        # 各軸の設定は (オフセットの添字, 中心ストリップID, ストリップ幅)。
+        axes = {"x": (0, 46.5, 2.55), "y": (1, 28.5, 2.58)}
+        cathodes = hits.filter(~F.col("cat").endswith("a"))
+        pairs = srppacPosDqdx.peak_pairs(cathodes, 8, [constants.ID_COLNAME, "cat"])
+
+        # 各イベントの各軸には有効なペアが最大1組。変換表を適用する前に横持ちにする。
+        pair = F.struct("id0", "id1", "c0c1")
+        pair_columns = []
+        for ppac in DETECTOR_NAMES:
+            for axis in axes:
+                category = ppac + axis
+                selected = F.when(F.col("cat") == category, pair)
+                pair_columns.append(F.first(selected, ignorenulls=True).alias(category))
+        wide = pairs.groupBy(constants.ID_COLNAME).agg(*pair_columns)
+
+        # 各軸の変換表で電荷比を補正し、位置を求める。
+        position_columns = []
+        for ppac in DETECTOR_NAMES:
+            for axis, (index, center, width) in axes.items():
+                category = ppac + axis
+                peak = F.col(category)
+                convert = udf_dict[f"{ppac}_{axis}c0"]
+                position = srppacPosDqdx.position_column(
+                    peak.id0, peak.id1, convert(peak.c0c1), center, width,
+                    offsets[ppac][index], turned=True,
+                )
+                position_columns.append(position.alias(category + "_pos"))
+
+        positions = wide.select(constants.ID_COLNAME, *position_columns)
+        positions = positions.persist(StorageLevel.MEMORY_AND_DISK)
+        cached.append(positions)
+
+        # 有効な信号がないイベントも残す。
+        data = events.join(signals, constants.ID_COLNAME, "left")
+        data = data.join(positions, constants.ID_COLNAME, "left")
+        if not full and require in DETECTOR_NAMES:
+            data = data.filter(F.col(require + "x_pos").isNotNull())
+
+        output = [F.col(constants.ID_COLNAME)]
+        for ppac in DETECTOR_NAMES:
+            if full:
+                output.extend(_full_output_columns(ppac))
             else:
-                srppac_df = srppac_df.join(result_df, [constants.ID_COLNAME], how="left")
+                output.extend(_short_output_columns(ppac))
+        result = data.select(*output)
+    except Exception:
+        for frame in reversed(cached):
+            frame.unpersist(blocking=True)
+        raise
 
-    return srppac_df
+    _persisted.extend(cached)
+    return result
 
 
 def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
@@ -215,14 +291,11 @@ def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
     Returns
     -------
     Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0
-    and mean anode timing as <plane>_timing. Planes with at least three
-    detectors require three non-null timings; smaller planes require one.
-    Any multi-hit array makes the plane timing null for that event.
 
     """
     if prm_df is None:
         raise ValueError("Call GetGeometryParams() or pass prm_df before Tracking()")
-    
+
     result_df = srppac_df
     for plane in PLANE_NAMES:
         position_columns = [
@@ -254,10 +327,10 @@ def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
             *[F.col(column).alias(plane + column) for column in ("x0", "y0", "a0", "b0")],
         )
         result_df = result_df.join(track_df, on=[constants.ID_COLNAME], how="left")
-        
+
     return result_df
-    
- 
+
+
 def main():
     import argparse
     from sparkOEDOModules.procModules import gpu
@@ -265,11 +338,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True,
                         help='input Parquet path, or a file stem under constants.DATA_PATH')
-    parser.add_argument('--output', help='output Parquet path (default: input stem + _srppac.parquet)')
+    parser.add_argument('--output', help='output Parquet path (default: input stem + _srppac_test.parquet)')
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
     parser.add_argument('--full', help='output full time charge data', action='store_true')
-    parser.add_argument('--require', help='required ppac name. Rows without this ppac column will be deleted')
-    parser.add_argument('--limit', help='limit the number of events to process', type=int)
+    parser.add_argument('--require', help='require a valid X position for this PPAC in short output')
+    parser.add_argument('--limit', help='limit input rows before decoding', type=int)
     gpu.add_arguments(parser)
     args = parser.parse_args()
     if args.partitions is not None and args.partitions < 1:
@@ -279,11 +352,11 @@ def main():
         input_path = args.input.rstrip('/')
     else:
         input_path = constants.DATA_PATH.rstrip('/') + '/' + args.input + '.parquet'
-    output_path = args.output or input_path[:-len('.parquet')] + '_srppac.parquet'
+    output_path = args.output or input_path[:-len('.parquet')] + '_srppac_test.parquet'
     if input_path.rstrip('/') == output_path.rstrip('/'):
         parser.error('--output must differ from --input')
 
-    builder = SparkSession.builder.appName('SRPPACDecode')
+    builder = SparkSession.builder.appName('SRPPACDecodeTest')
     if constants.SERVER_TYPE != 'aws':
         builder = (builder.master(constants.MASTER)
                    .config('spark.driver.memory', '20g')
@@ -303,10 +376,13 @@ def main():
         LoadCSVFiles(spark)
         GetGeometryParams(spark)
         srppac_df = Process(exploded_df, args.full, args.require)
-        result_df=Tracking(srppac_df,prm_df)
+        result_df = Tracking(srppac_df, prm_df)
         result_df.write.mode('overwrite').parquet(output_path)
     finally:
-        spark.stop()
+        try:
+            ReleaseCache()
+        finally:
+            spark.stop()
 
 
 if __name__ == '__main__':
