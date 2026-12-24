@@ -1,17 +1,34 @@
+"""MWDC reconstruction with event-level aggregation across all six planes.
+
+Run from the repository root with the spark-oedo environment active::
+
+    python -m sparkOEDOModules.detectorProcs.mwdc.mwdcMain_test --input /path/to/optics0105_segdata.parquet
+
+Both V1190 segment Parquet and decoded segdata/hits Parquet are supported.
+The default output suffix is _mwdc_test.parquet. In notebooks, call
+ReleaseCache() after writing or collecting the Process() or Tracking() result.
+"""
+
+from pyspark import StorageLevel
 from pyspark.sql.types import BinaryType
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
-from sparkOEDOModules.procModules import tref, manipulation, mapper, tot, calibrator, constants, monotoneTableConverter,track
+from sparkOEDOModules.procModules import (
+    calibrator, constants, manipulation, mapper, monotoneTableConverter, tot, track, tref,
+)
 from sparkOEDOModules.detectorProcs.mwdc import mwdcdt2dl, mwdcFindLR
 
-DETECTOR_NAMES = ["dca1x","dca1u","dca1y","dca2x","dca2u","dca2y"]
-PLANE_NAMES=["dca"] #dca:FE10 
+DETECTOR_NAMES = ["dca1x", "dca1u", "dca1y", "dca2x", "dca2u", "dca2y"]
+PLANE_NAMES = ["dca"]  # FE10
 
-mapping_df=None
-tref_mapping_df=None
-udf_dict={}
+mapping_df = None
+tref_mapping_df = None
+prm_df = None
+udf_dict = {}
+_persisted: list[DataFrame] = []
+
 
 def LoadCSVFiles(spark: SparkSession):
     global mapping_df, tref_mapping_df, udf_dict
@@ -22,12 +39,13 @@ def LoadCSVFiles(spark: SparkSession):
         new_udfs = {}
         for det in DETECTOR_NAMES:
             new_udfs[det] = monotoneTableConverter.getConverterUDF(
-                    spark, 'mwdc/dt2dl_' + det + '.csv')
-            mapping_df, tref_mapping_df, udf_dict = new_mapping, new_tref, new_udfs
+                spark, 'mwdc/dt2dl_' + det + '.csv'
+            )
+        mapping_df, tref_mapping_df, udf_dict = new_mapping, new_tref, new_udfs
 
 
 def DecodeRawData(spark: SparkSession, rawDF: DataFrame) -> DataFrame:
-    """"
+    """Return flat hits for Process().
     V1190 segments (mod == 24) are decoded with the existing Scala UDF.
     Other module types are excluded before decoding. The segment metadata
     is retained; channel/measurement become ch/value for mapper and tref.
@@ -112,109 +130,103 @@ def GetGeometryParams(spark: SparkSession) -> DataFrame:
     return prm_df
 
 
+def ReleaseCache() -> None:
+    """Process() の結果を使い終わったら、保存した中間データを解放する。"""
+    while _persisted:
+        _persisted.pop().unpersist(blocking=True)
 
-def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
+
+def Process(rawDF: DataFrame, full: bool, require: str | None) -> DataFrame:
+    """Return the same position, SSR and wire ID columns as mwdcMain.Process().
+
+    As in the original, full and require are accepted for compatibility.
+    Call ReleaseCache() after the last action on the result or its tracks.
     """
-    Main processor function for mwdc detectors
-
-    Parameters
-    ----------
-    rawDF: Input rawdata DataFrame
-    full: Flag for full outputs
-    require: Only include rows with column "require" is not null
-
-    Returns
-    -------
-    Output DataFrame
-    """
-
-    if mapping_df == None:
+    if mapping_df is None:
         print("Call LoadCSVFiles() before calling Process()")
         return
-    
-    if prm_df == None:
+    if prm_df is None:
         print("Call GetGeometryParams() before calling Process()")
         return
 
-    # Map tref channels first
-    tref_df = tref.Tref(rawDF, tref_mapping_df)
-    # Generate timecharge dataframes
-    df = mapper.Map(rawDF, mapping_df, [constants.ID_COLNAME,"cat","value","id","edge","dev","fp","det","geo"])
+    event = constants.ID_COLNAME
+    events = rawDF.select(event).distinct()
+    references = tref.Tref(rawDF, tref_mapping_df)
+    hits = mapper.Map(rawDF, mapping_df, [
+        event, "cat", "value", "id", "edge", "dev", "fp", "det", "geo",
+    ])
 
-    ################## for sharaq 18, double entries are generated for the same event and same channel. To remove the double entries, we will use the following logic:
-    id_col = constants.ID_COLNAME
-    target = ((F.col("dev") == 11)& (F.col("fp") == 10)& (F.col("det") == 31)& (F.col("geo") == 0))
-    reference = ((F.col("dev") == 11)& (F.col("fp") == 10)& (F.col("det") == 31)& (F.col("geo") == 1))
-    event_window = Window.partitionBy(id_col)
-    new_tref_df = tref_df.withColumn("_ref_value",F.max(F.when(reference, F.col("value"))).over(event_window),)
-    # 同じイベント・同じチャンネル内で、基準値との差が小さい順に番号を付ける
-    rank_window = (
-         Window.partitionBy(id_col, "dev", "fp", "det", "geo")
-        .orderBy(F.abs(F.col("value") - F.col("_ref_value"))
-                 .asc_nulls_last(),F.col("value").asc(),))
-    filtered_df = (new_tref_df.withColumn("_rank", F.row_number().over(rank_window))
-        .filter((~target)| F.col("_ref_value").isNull()| (F.col("_rank") == 1)).drop("_ref_value", "_rank"))
-    #####################################################################################
+    # SHARAQ18の重複Tref対策。geo=1の最大時刻に最も近いgeo=0の時刻を残す。
+    fe10 = (F.col("dev") == 11) & (F.col("fp") == 10) & (F.col("det") == 31)
+    target = fe10 & (F.col("geo") == 0)
+    reference = fe10 & (F.col("geo") == 1)
+    reference_time = F.max(F.when(reference, F.col("value"))).over(Window.partitionBy(event))
+    references = references.withColumn("_ref_value", reference_time)
 
-    df = tref.SubtractTref(df,filtered_df) # Tref subtraction
-    df = manipulation.Validate(df,[-17000,-14000])
-         # Flip edge for cathode signals (trailingComesFirst=True)
-    #df = df.withColumn("edge", F.when(F.col("cat").endswith("a"), F.col("edge")).otherwise(1-F.col("edge")))
-    df = tot.Tot(df)
-
-    ######################################################################
-    ## Keep the earliest hit per event and signal before joining detector data.
-    ## Rank before ToFloat adds random jitter to the measured timing.
-    hit_window = Window.partitionBy(constants.ID_COLNAME, "cat").orderBy(
-        F.col("timing").asc_nulls_last(), F.col("charge").desc_nulls_last(),
-        F.col("id").asc_nulls_last(),
+    distance = F.abs(F.col("value") - F.col("_ref_value"))
+    ref_window = Window.partitionBy(event, "dev", "fp", "det", "geo").orderBy(
+        distance.asc_nulls_last(), F.col("value").asc(),
     )
-    df = df.withColumn("rank", F.row_number().over(hit_window))
-    df = df.filter(F.col("rank") == 1).drop("rank")
-    ######################################################################
-    df = calibrator.ToFloat(df,"charge", 0, 0.09765627)
-    df = calibrator.ToFloat(df,"timing", 0, 0.09765627)
-    mwdc_df = rawDF.select(constants.ID_COLNAME).dropDuplicates([constants.ID_COLNAME])
+    references = references.withColumn("_rank", F.row_number().over(ref_window))
+    keep = (~target) | F.col("_ref_value").isNull() | (F.col("_rank") == 1)
+    references = references.filter(keep).drop("_ref_value", "_rank")
 
-    for det in DETECTOR_NAMES:
-        det_df = df.filter(F.col("cat") == det)
-        dl_df=mwdcdt2dl.mwdcdt2dl(det_df,udf_dict[det],9.0)
-        dl_df=dl_df.withColumnRenamed("dl", det+"_dl")
-        det_df=det_df.withColumnRenamed("id", det+"_id")
-        #.withColumnRenamed("charge", det+"_charge").withColumnRenamed("timing", det+"_timing")
-        dl_df=dl_df.join(det_df, constants.ID_COLNAME, how="left").select(constants.ID_COLNAME, det+"_id", det+"_dl")
-        mwdc_df = mwdc_df.join(dl_df, constants.ID_COLNAME, how="left")
-    ##################### Find positions from id and dl values ############### 
-    ssr_max = float("inf")
-    final_df = mwdcFindLR.FindTrack(mwdc_df, prm_df, ssr_max)
-    plane_names = [row["name"] for row in prm_df.select("name").collect()]
-    final_df = final_df.select(
-        constants.ID_COLNAME,
-        *[F.col(plane_name + column)
-          for plane_name in plane_names for column in ("GetX", "GetY", "SSR")],
-    )
-    temp_df=mwdc_df.select(constants.ID_COLNAME,"dca1x_id","dca1y_id","dca2x_id","dca2y_id")
-    final_df=final_df.join(temp_df,constants.ID_COLNAME,how="left")
-    return final_df
+    # ToTの両エッジで同じ参照時刻補正を使う。必要な列だけを保存する。
+    hits = tref.SubtractTref(hits, references)
+    hits = manipulation.Validate(hits, [-17000, -14000])
+    hits = hits.select(event, "cat", "id", "value", "edge").persist(StorageLevel.MEMORY_AND_DISK)
+    try:
+        # 乱数を加える前に各面の最早ヒットを選ぶ。同時なら電荷の大きい順、ID順。
+        pulses = tot.Tot(hits)
+        hit_window = Window.partitionBy(event, "cat").orderBy(
+            F.col("timing").asc_nulls_last(),
+            F.col("charge").desc_nulls_last(),
+            F.col("id").asc_nulls_last(),
+        )
+        pulses = pulses.withColumn("rank", F.row_number().over(hit_window))
+        earliest = pulses.filter(F.col("rank") == 1)
+        earliest = calibrator.ToFloat(earliest, "timing", 0, 0.09765627)
+
+        # 各面には最大1ヒット。6面のワイヤーIDと時刻を一度に1イベント1行にする。
+        signal_columns = []
+        for plane in DETECTOR_NAMES:
+            matches = F.col("cat") == plane
+            wire = F.when(matches, F.col("id"))
+            timing = F.when(matches, F.col("timing"))
+            signal_columns.append(F.max(wire).alias(plane + "_id"))
+            signal_columns.append(F.max(timing).alias(plane + "_timing"))
+        signals = earliest.groupBy(event).agg(*signal_columns)
+
+        # 面ごとの変換表を同じ行に適用し、ドリフト長とIDの再結合を省く。
+        plane_columns = []
+        for plane in DETECTOR_NAMES:
+            timing = F.col(plane + "_timing")
+            dl = mwdcdt2dl.drift_length_column(timing, udf_dict[plane], cellsize=9.0)
+            plane_columns.append(F.col(plane + "_id"))
+            plane_columns.append(F.when(timing.isNotNull(), dl).alias(plane + "_dl"))
+        measurements = signals.select(event, *plane_columns)
+
+        # ヒットのないイベントも残す。FindTrackは入力のワイヤーIDも保持する。
+        data = events.join(measurements, event, "left")
+        fitted = mwdcFindLR.FindTrack(data, prm_df, ssr_max=float("inf"))
+        positions = [name for name in fitted.columns if name.endswith(("GetX", "GetY", "SSR"))]
+        wire_ids = [plane + "_id" for plane in DETECTOR_NAMES if plane.endswith(("x", "y"))]
+
+        # Trackingと最終出力の両方で使うため、左右8通りのフィット結果を保存する。
+        result = fitted.select(event, *positions, *wire_ids).persist(StorageLevel.MEMORY_AND_DISK)
+    except Exception:
+        hits.unpersist(blocking=True)
+        raise
+
+    _persisted.extend([hits, result])
+    return result
+
 
 def Tracking(final_df: DataFrame, prm_df: DataFrame) -> DataFrame:
-    """Add track parameters for each prefix in PLANE_NAMES.
-    Parameters
-    ----------
-    dlppac_df: Input DataFrame containing "GetX","GetY" columns
-    prm_df : geometry DataFrame for tracking or extrapolation
-
-    Returns
-    -------
-    Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0
-    and mean anode timing as <plane>_timing. Planes with at least three
-    detectors require three non-null timings; smaller planes require one.
-    Timing is null when too few timings are available or tracking rejects the event.
-
-    """
+    """Add x0, y0 (mm) and a0, b0 (mrad) for each prefix in PLANE_NAMES."""
     if prm_df is None:
         raise ValueError("Call GetGeometryParams() or pass prm_df before Tracking()")
-    
+
     result_df = final_df
     for plane in PLANE_NAMES:
         position_columns = [
@@ -223,7 +235,7 @@ def Tracking(final_df: DataFrame, prm_df: DataFrame) -> DataFrame:
         ]
         if not position_columns:
             continue
-        # delete last 4 charactors if column name ends with "GetX" and "GetY"
+        # GetX / GetY の接尾辞を除いて検出器名を取得する。
         x_names = {column[:-4] for column in position_columns if column.endswith("GetX")}
         y_names = {column[:-4] for column in position_columns if column.endswith("GetY")}
         if x_names != y_names:
@@ -257,11 +269,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True,
                         help='input Parquet path, or a file stem under constants.DATA_PATH')
-    parser.add_argument('--output', help='output Parquet path (default: input stem + _srppac.parquet)')
+    parser.add_argument('--output', help='output Parquet path (default: input stem + _mwdc_test.parquet)')
     parser.add_argument('--partitions', help='number of partitions', nargs='?', const=1, type=int)
-    parser.add_argument('--full', help='output full time charge data', action='store_true')
-    parser.add_argument('--require', help='required ppac name. Rows without this ppac column will be deleted')
-    parser.add_argument('--limit', help='limit the number of events to process', type=int)
+    parser.add_argument('--full', help='accepted for compatibility; MWDC output is fixed', action='store_true')
+    parser.add_argument('--require', help='accepted for compatibility; no detector filter is applied')
+    parser.add_argument('--limit', help='limit input rows before decoding', type=int)
     gpu.add_arguments(parser)
     args = parser.parse_args()
     if args.partitions is not None and args.partitions < 1:
@@ -271,11 +283,11 @@ def main():
         input_path = args.input.rstrip('/')
     else:
         input_path = constants.DATA_PATH.rstrip('/') + '/' + args.input + '.parquet'
-    output_path = args.output or input_path[:-len('.parquet')] + '_mwdc.parquet'
+    output_path = args.output or input_path[:-len('.parquet')] + '_mwdc_test.parquet'
     if input_path.rstrip('/') == output_path.rstrip('/'):
         parser.error('--output must differ from --input')
 
-    builder = SparkSession.builder.appName('MWDCDecode')
+    builder = SparkSession.builder.appName('MWDCDecodeTest')
     if constants.SERVER_TYPE != 'aws':
         builder = (builder.master(constants.MASTER)
                    .config('spark.driver.memory', '20g')
@@ -293,13 +305,17 @@ def main():
             raw_df = raw_df.repartition(args.partitions)
 
         LoadCSVFiles(spark)
-        exploded_df = mapper.ExplodeRawData(raw_df)
+        exploded_df = DecodeRawData(spark, raw_df)
         GetGeometryParams(spark)
         detector_df = Process(exploded_df, args.full, args.require)
-        result_df=Tracking(detector_df,prm_df)
-        #detector_df.write.mode("overwrite").parquet(output_path)
+        result_df = Tracking(detector_df, prm_df)
+        result_df.write.mode("overwrite").parquet(output_path)
     finally:
-        spark.stop()
+        try:
+            ReleaseCache()
+        finally:
+            spark.stop()
+
 
 if __name__ == '__main__':
     main()
