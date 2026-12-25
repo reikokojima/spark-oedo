@@ -245,7 +245,7 @@ def _detectors_by_plane(columns: list[str]) -> dict[str, set[str]]:
 def Tracking(final_df: DataFrame, prm_df: DataFrame) -> DataFrame:
     """各焦点面の z=0 での位置 (x0, y0) [mm] と角度 (a0, b0) [mrad] をイベントごとに求める。
 
-    2台の面では両点から外挿し、4台の面ではX・Yそれぞれ3点以上で直線をフィットする。
+    2台の面では両点から外挿し、4台の面ではX・Yそれぞれ2点以上で直線をフィットする。
     必要な点数に満たない場合は、その面の4列を null にしてイベントを残す。
     """
     if prm_df is None:

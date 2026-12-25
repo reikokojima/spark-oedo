@@ -29,8 +29,9 @@ def track_4points(
     name and geometry=[xz_offset, yz_offset, z_offset]. The offsets are
     Z distances from z_offset to the X and Y measurement planes, respectively.
     X is fitted at z_offset + xz_offset, Y at z_offset + yz_offset.
-    Each axis needs at least three non-null positions. The intercept is the
-    position at z=0, and the angle is the fitted slope multiplied by 1000.
+    Each axis needs at least two non-null positions.
+    The intercept is the position at z=0, and the angle is the fitted slope
+    multiplied by 1000.
     """
     parameters = prm_df.select("name", "geometry").collect()
     valid, columns = track_4point_columns(track_4point_sums(parameters))
@@ -86,7 +87,7 @@ def track_4point_columns(sums: dict[str, Column]) -> tuple[Column, dict[str, Col
 
     x0, a0, nx = fit_expr("X")
     y0, b0, ny = fit_expr("Y")
-    valid = (nx >= 3) & (ny >= 3)
+    valid = (nx >= 2) & (ny >= 2)
     return valid, {"x0": x0, "y0": y0, "a0": a0, "b0": b0}
 
 
