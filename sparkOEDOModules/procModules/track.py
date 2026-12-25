@@ -1,9 +1,20 @@
 """Fit event-by-event tracks from reconstructed DLPPAC positions."""
 
-from pyspark.sql import DataFrame
+from pyspark.sql import Column, DataFrame, Row
 from pyspark.sql import functions as F
 
 from sparkOEDOModules.procModules import constants
+
+
+def _select_tracks(detector_df, event_col, parameters, valid, columns):
+    required = {event_col}
+    required.update(f"{row['name']}{axis}" for row in parameters for axis in ("X", "Y"))
+    missing = required - set(detector_df.columns)
+    if missing:
+        raise ValueError(f"input detector_df is missing tracking columns: {sorted(missing)}")
+    return detector_df.filter(valid).select(
+        event_col, *[value.alias(name) for name, value in columns.items()]
+    )
 
 
 def track_4points(
@@ -22,26 +33,28 @@ def track_4points(
     position at z=0, and the angle is the fitted slope multiplied by 1000.
     """
     parameters = prm_df.select("name", "geometry").collect()
+    valid, columns = track_4point_columns(track_4point_sums(parameters))
+    return _select_tracks(detector_df, event_col, parameters, valid, columns)
+
+
+def track_4point_sums(
+    parameters: list[Row], position_prefix: str = "",
+) -> dict[str, Column]:
+    """Return the five sums per axis shared by the intercept and slope."""
     names = [row["name"] for row in parameters]
     if len(names) != 4 or len(set(names)) != 4:
         raise ValueError("prm_df must contain exactly four distinct detector-plane names")
-
-    required = {event_col}
-    required.update(f"{name}{axis}" for name in names for axis in ("X", "Y"))
-    missing = required - set(detector_df.columns)
-    if missing:
-        raise ValueError(f"input detector_df is missing tracking columns: {sorted(missing)}")
 
     for row in parameters:
         geometry = row["geometry"]
         if geometry is None or len(geometry) != 3 or any(offset is None for offset in geometry):
             raise ValueError(f"Invalid geometry for detector {row['name']!r}: {geometry}")
 
-    def fit_expr(axis):
-        axis_index = 0 if axis == "X" else 1
+    sums = {}
+    for axis_index, axis in enumerate(("X", "Y")):
         counts, zs, zzs, values, zvalues = [], [], [], [], []
         for row in parameters:
-            value = F.col(f"{row['name']}{axis}")
+            value = F.col(f"{row['name']}{position_prefix}{axis}")
             valid = value.isNotNull()
             geometry = row["geometry"]
             z = F.lit(float(geometry[2]) + float(geometry[axis_index]))
@@ -51,8 +64,20 @@ def track_4points(
             values.append(F.when(valid, value).otherwise(0.0))
             zvalues.append(F.when(valid, value * z).otherwise(0.0))
 
-        n, sz, szz = sum(counts), sum(zs), sum(zzs)
-        sv, szv = sum(values), sum(zvalues)
+        sums[axis + "_n"] = sum(counts)
+        sums[axis + "_sz"] = sum(zs)
+        sums[axis + "_szz"] = sum(zzs)
+        sums[axis + "_sv"] = sum(values)
+        sums[axis + "_szv"] = sum(zvalues)
+    return sums
+
+
+def track_4point_columns(sums: dict[str, Column]) -> tuple[Column, dict[str, Column]]:
+    """Fit each axis using the expressions or projected columns from track_4point_sums."""
+    def fit_expr(axis):
+        n = sums[axis + "_n"]
+        sz, szz = sums[axis + "_sz"], sums[axis + "_szz"]
+        sv, szv = sums[axis + "_sv"], sums[axis + "_szv"]
         denominator = n * szz - sz * sz
         # A fit is undefined when every valid point has the same Z coordinate.
         intercept = F.when(denominator != 0.0, (szz * sv - sz * szv) / denominator)
@@ -61,10 +86,8 @@ def track_4points(
 
     x0, a0, nx = fit_expr("X")
     y0, b0, ny = fit_expr("Y")
-    return detector_df.filter((nx >= 3) & (ny >= 3)).select(
-        event_col, x0.alias("x0"), y0.alias("y0"),
-        a0.alias("a0"), b0.alias("b0"),
-    )
+    valid = (nx >= 3) & (ny >= 3)
+    return valid, {"x0": x0, "y0": y0, "a0": a0, "b0": b0}
 
 
 def track_2points(
@@ -83,15 +106,17 @@ def track_2points(
     track values because they do not define an extrapolation.
     """
     parameters = prm_df.select("name", "geometry").collect()
+    valid, columns = track_2point_columns(parameters)
+    return _select_tracks(detector_df, event_col, parameters, valid, columns)
+
+
+def track_2point_columns(
+    parameters: list[Row], position_prefix: str = "",
+) -> tuple[Column, dict[str, Column]]:
+    """Build the two-point acceptance condition and extrapolation expressions."""
     names = [row["name"] for row in parameters]
     if len(names) != 2 or len(set(names)) != 2:
         raise ValueError("prm_df must contain exactly two distinct detector-plane names")
-
-    required = {event_col}
-    required.update(f"{name}{axis}" for name in names for axis in ("X", "Y"))
-    missing = required - set(detector_df.columns)
-    if missing:
-        raise ValueError(f"input detector_df is missing tracking columns: {sorted(missing)}")
 
     for row in parameters:
         geometry = row["geometry"]
@@ -102,7 +127,7 @@ def track_2points(
     dz = F.lit(z2 - z1)
 
     def extrapolate(axis):
-        value1, value2 = (F.col(f"{name}{axis}") for name in names)
+        value1, value2 = (F.col(f"{name}{position_prefix}{axis}") for name in names)
         valid = value1.isNotNull() & value2.isNotNull()
         intercept = F.when(dz != 0.0, (value1 * z2 - value2 * z1) / dz)
         slope = F.when(dz != 0.0, (value2 - value1) / dz * 1000.0)
@@ -110,7 +135,4 @@ def track_2points(
 
     x0, a0, valid_x = extrapolate("X")
     y0, b0, valid_y = extrapolate("Y")
-    return detector_df.filter(valid_x & valid_y).select(
-        event_col, x0.alias("x0"), y0.alias("y0"),
-        a0.alias("a0"), b0.alias("b0"),
-    )
+    return valid_x & valid_y, {"x0": x0, "y0": y0, "a0": a0, "b0": b0}

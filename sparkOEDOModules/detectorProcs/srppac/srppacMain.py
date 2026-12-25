@@ -281,54 +281,88 @@ def Process(rawDF: DataFrame, full: bool, require: str | None) -> DataFrame:
     return result
 
 
+def _detectors_by_plane(columns: list[str]) -> dict[str, set[str]]:
+    """位置の列名から各測定面の検出器名を取り出す。例として sr91x_pos は sr9 の sr91。"""
+    detectors = {}
+    for plane in PLANE_NAMES:
+        plane_columns = [name for name in columns if name.startswith(plane)]
+        x_names = {name.removesuffix("x_pos") for name in plane_columns if name.endswith("x_pos")}
+        y_names = {name.removesuffix("y_pos") for name in plane_columns if name.endswith("y_pos")}
+
+        if not x_names and not y_names:
+            continue
+        if x_names != y_names:
+            raise ValueError(f"Plane {plane!r} must have matching x_pos/y_pos detector columns")
+        if len(x_names) not in (2, 4):
+            raise ValueError(f"Plane {plane!r} requires 2 or 4 x_pos columns; found {len(x_names)}")
+
+        detectors[plane] = x_names
+
+    return detectors
+
+
 def Tracking(srppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
-    """Add track parameters for each prefix in PLANE_NAMES.
-    Parameters
-    ----------
-    srppac_df: Input DataFrame containing <detector>x_pos/y_pos columns
-    prm_df : geometry DataFrame for tracking or extrapolation
+    """各測定面の z=0 での位置 (x0, y0) と角度 (a0, b0) をイベントごとに求める。
 
-    Returns
-    -------
-    Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0
-
+    2台の面では両点から外挿し、4台の面ではX・Yそれぞれ3点以上で直線をフィットする。
+    必要な点数に満たない場合は、その面の4列を null にしてイベントを残す。
     """
     if prm_df is None:
         raise ValueError("Call GetGeometryParams() or pass prm_df before Tracking()")
 
-    result_df = srppac_df
-    for plane in PLANE_NAMES:
-        position_columns = [
-            column for column in srppac_df.columns
-            if column.startswith(plane) and column.endswith(("x_pos", "y_pos"))
-        ]
-        if not position_columns:
-            continue
-        # delete last 5 charactor if column name ends with "x_pos" and "y_pos"
-        x_names = {column[:-5] for column in position_columns if column.endswith("x_pos")}
-        y_names = {column[:-5] for column in position_columns if column.endswith("y_pos")}
-        if x_names != y_names:
-            raise ValueError(f"Plane {plane!r} must have matching x_pos/y_pos detector columns")
-        if len(x_names) == 4:   # 4points tracking
-            track_function = track.track_4points
-        elif len(x_names) == 2: # 2point extrapolation
-            track_function = track.track_2points
+    input_columns = srppac_df.columns
+    detectors_by_plane = _detectors_by_plane(input_columns)
+    if not detectors_by_plane:
+        return srppac_df
+
+    event = constants.ID_COLNAME
+    if event not in input_columns:
+        raise ValueError(f"Input is missing event ID column: {event}")
+
+    # 1. 全測定面の幾何パラメータを一度だけ読み込む。
+    detector_names = set().union(*detectors_by_plane.values())
+    geometry = (
+        prm_df.filter(F.col("name").isin(sorted(detector_names)))
+        .select("name", "geometry")
+        .collect()
+    )
+
+    # track.py が扱う X, Y の列名にそろえる。元の x_pos, y_pos は出力用に残す。
+    positions = {}
+    for name in detector_names:
+        positions[name + "__track_X"] = F.col(name + "x_pos")
+        positions[name + "__track_Y"] = F.col(name + "y_pos")
+    data = srppac_df.withColumns(positions)
+
+    # 2. 測定面ごとに、検出器の台数に応じて飛跡の計算式を組み立てる。
+    intermediate_columns = {}
+    track_columns = []
+    for plane, detectors in detectors_by_plane.items():
+        parameters = [row for row in geometry if row.name in detectors]
+
+        if len(detectors) == 2:
+            valid, track_values = track.track_2point_columns(parameters, position_prefix="__track_")
         else:
-            raise ValueError(f"Plane {plane!r} requires 2 or 4 x_pos columns; found {len(x_names)}")
+            # 4点フィットでは、切片と傾きに共通の和を一時列にして再利用する。
+            sums = track.track_4point_sums(parameters, position_prefix="__track_")
+            sum_columns = {}
+            for key, expression in sums.items():
+                column_name = f"__srppac_{plane}_{key}"
+                intermediate_columns[column_name] = expression
+                sum_columns[key] = F.col(column_name)
 
-        # track.py expects <detector>X/Y rather than <detector>x_pos/y_pos.
-        detector_df = srppac_df.select(
-            constants.ID_COLNAME,
-            *[F.col(column).alias(column[:-5] + column[-5].upper()) for column in position_columns],
-        )
-        plane_geom_df = prm_df.filter(F.col("name").isin(sorted(x_names)))
-        track_df = track_function(detector_df, plane_geom_df).select(
-            constants.ID_COLNAME,
-            *[F.col(column).alias(plane + column) for column in ("x0", "y0", "a0", "b0")],
-        )
-        result_df = result_df.join(track_df, on=[constants.ID_COLNAME], how="left")
+            valid, track_values = track.track_4point_columns(sum_columns)
 
-    return result_df
+        accepted = F.col(event).isNotNull() & valid
+        for name, value in track_values.items():
+            track_columns.append(F.when(accepted, value).alias(plane + name))
+
+    # 3. Process() は1イベント1行なので、結合せずに元の行に飛跡を追加する。
+    if intermediate_columns:
+        data = data.withColumns(intermediate_columns)
+
+    data_columns = [name for name in input_columns if name != event]
+    return data.select(event, *data_columns, *track_columns)
 
 
 def main():

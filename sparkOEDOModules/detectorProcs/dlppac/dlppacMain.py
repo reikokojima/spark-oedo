@@ -6,7 +6,7 @@ Raw RIDF files and block_data Parquet must first be converted to segments.
 
 Run from the repository root with the spark-oedo environment active::
 
-    python -m sparkOEDOModules.detectorProcs.dlppac.dlppacMain_test \
+    python -m sparkOEDOModules.detectorProcs.dlppac.dlppacMain \
         --input /path/to/run_segdata(.parquet) --full
 
 Configure the Scala decoder JAR in the environment before starting Spark.
@@ -278,56 +278,84 @@ def Process(rawDF: DataFrame, full: bool, require: str) -> DataFrame:
     return result
 
 
+def _detectors_by_plane(columns: list[str]) -> dict[str, set[str]]:
+    """位置の列名から各焦点面の検出器名を取り出す。例として f31AGetX は f3 の f31A。"""
+    detectors = {}
+    for plane in PLANE_NAMES:
+        plane_columns = [name for name in columns if name.startswith(plane)]
+        x_names = {name.removesuffix("GetX") for name in plane_columns if name.endswith("GetX")}
+        y_names = {name.removesuffix("GetY") for name in plane_columns if name.endswith("GetY")}
+
+        if not x_names and not y_names:
+            continue
+        if x_names != y_names:
+            raise ValueError(f"Plane {plane!r} must have matching GetX/GetY detector columns")
+        if len(x_names) not in (2, 4):
+            raise ValueError(f"Plane {plane!r} requires 2 or 4 GetX columns; found {len(x_names)}")
+
+        detectors[plane] = x_names
+
+    return detectors
+
+
 def Tracking(dlppac_df: DataFrame, prm_df: DataFrame) -> DataFrame:
-    """Add track parameters for each prefix in PLANE_NAMES.
-    Parameters
-    ----------
-    dlppac_df: Input DataFrame containing "GetX","GetY" columns
-    prm_df : geometry DataFrame for tracking or extrapolation
+    """各焦点面の z=0 での位置 (x0, y0) と角度 (a0, b0) をイベントごとに求める。
 
-    Returns
-    -------
-    Output DataFrame containing reconstructed "x0","y0","a0","b0" at z=0
-    and mean anode timing as <plane>_timing. Planes with at least three
-    detectors require three non-null timings; smaller planes require one.
-    Timing is null when too few timings are available or tracking rejects the event.
-
+    4台の面ではX・Yそれぞれ3点以上で直線をフィットし、2台の面では両点から外挿する。
+    必要な点数に満たない場合は、その面の4列を null にしてイベントを残す。
     """
     if prm_df is None:
         raise ValueError("Call GetGeometryParams() or pass prm_df before Tracking()")
 
-    result_df = dlppac_df
-    for plane in PLANE_NAMES:
-        position_columns = [
-            column for column in dlppac_df.columns
-            if column.startswith(plane) and column.endswith(("GetX", "GetY"))
-        ]
-        if not position_columns:
-            continue
-        # delete last 4 charactors if column name ends with "GetX" and "GetY"
-        x_names = {column[:-4] for column in position_columns if column.endswith("GetX")}
-        y_names = {column[:-4] for column in position_columns if column.endswith("GetY")}
-        if x_names != y_names:
-            raise ValueError(f"Plane {plane!r} must have matching GetX/GetY detector columns")
-        if len(x_names) == 4: # 4points tracking
-            track_function = track.track_4points
-        elif len(x_names) == 2: # 2point extrapolation
-            track_function = track.track_2points
-        else:
-            raise ValueError(f"Plane {plane!r} requires 2 or 4 GetX columns; found {len(x_names)}")
+    input_columns = dlppac_df.columns
+    detectors_by_plane = _detectors_by_plane(input_columns)
+    #detectors_by_plane = {"f3": {"f31A", "f31B", "f32A", "f32B"},"f5": {"f51A", "f51B", "f52A", "f52B"}}
+    if not detectors_by_plane:
+        return dlppac_df
 
-        # track.py expects <detector>X/Y rather than <detector>GetX/GetY.
-        detector_df = dlppac_df.select(
-            constants.ID_COLNAME,
-            *[F.col(column).alias(column[:-4] + column[-1]) for column in position_columns],
-        )
-        plane_geom_df = prm_df.filter(F.col("name").isin(sorted(x_names)))
-        track_df = track_function(detector_df, plane_geom_df).select(
-            constants.ID_COLNAME,
-            *[F.col(column).alias(plane + column) for column in ("x0", "y0", "a0", "b0")],
-        )
-        result_df = result_df.join(track_df, on=[constants.ID_COLNAME], how="left")
-    return result_df
+    event = constants.ID_COLNAME
+    if event not in input_columns:
+        raise ValueError(f"Input is missing event ID column: {event}")
+
+    # 1. 全焦点面の幾何パラメータを一度だけ読み込む。
+    detector_names = set().union(*detectors_by_plane.values())
+    #detector_names = {"f31A", "f31B", "f32A", "f32B","f51A", "f51B", "f52A", "f52B"}
+    geometry = (
+        prm_df.filter(F.col("name").isin(sorted(detector_names)))
+        .select("name", "geometry")
+        .collect()
+    )
+
+    # 2. 焦点面ごとに、検出器の台数に応じて飛跡の計算式を組み立てる。
+    intermediate_columns = {}
+    track_columns = []
+    for plane, detectors in detectors_by_plane.items():
+        parameters = [row for row in geometry if row.name in detectors]
+
+        if len(detectors) == 2:
+            valid, track_values = track.track_2point_columns(parameters, position_prefix="Get")
+        else:
+            # 4点フィットでは、切片と傾きに共通の和を一時列にして再利用する。
+            sums = track.track_4point_sums(parameters, position_prefix="Get")
+            sum_columns = {}
+            for key, expression in sums.items():
+                column_name = f"__dlppac_{plane}_{key}"
+                intermediate_columns[column_name] = expression
+                sum_columns[key] = F.col(column_name)
+
+            valid, track_values = track.track_4point_columns(sum_columns)
+
+        # 例として f3 の x0 は f3x0 として出力する。
+        accepted = F.col(event).isNotNull() & valid
+        for name, value in track_values.items():
+            track_columns.append(F.when(accepted, value).alias(plane + name))
+
+    # 3. 1イベント1行のまま、入力列と飛跡だけを出力する。
+    if intermediate_columns:
+        dlppac_df = dlppac_df.withColumns(intermediate_columns)
+
+    data_columns = [name for name in input_columns if name != event]
+    return dlppac_df.select(event, *data_columns, *track_columns)
 
 
 def main():
